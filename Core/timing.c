@@ -494,21 +494,51 @@ static void camera_run(GB_gameboy_t *gb, uint8_t cycles)
    (advance_cycles_fast) and skip the units, except the PPU. The budget is recomputed after every full call, and
    GB_ff_invalidate resets it wherever state it depends on can change (memory writes outside
    WRAM/HRAM, every non-trivial APU/DMA run, VBlank (user callbacks), HALT fast-forward, STOP,
-   reset, state load, configuration setters). A budget that is too small is always safe: the full call runs. */
+   reset, state load, configuration setters). A budget that is too small is always safe: the full call runs.
+   Most calls past the budget only pass its APU limits (a sample is due). ff_apu_slack is how many cycles
+   later the first other limit comes; within it, advance_cycles_apu runs instead of the full call, and
+   usually only recomputes the APU limits. */
+
+/* The APU's part of the budget: given how many cycles the other limits allow, sets ff_apu_slack and
+   returns the budget. */
+static inline __attribute__((always_inline)) uint32_t ff_limit_to_apu(GB_gameboy_t *gb, uint32_t event_budget)
+{
+    gb->ff_apu_slack = 0;
+    if (GB_apu_flags_need_run(gb)) return 0;
+    /* GB_apu_run(gb, false) must stay an early-out */
+    if (gb->apu_output.cycles_since_render > gb->apu_output.max_cycles_per_sample) return 0;
+    const uint32_t max_cycles = gb->apu_output.max_cycles_per_sample - gb->apu_output.cycles_since_render;
+    const uint16_t apu_cycles0 = gb->apu.apu_cycles;
+    const unsigned sample_cycles0 = gb->apu_output.sample_cycles;
+    const unsigned clock_rate = gb->clock_rate;
+    if (apu_cycles0 >= max_cycles || sample_cycles0 >= clock_rate) return 0;
+    
+    uint32_t max_ticks = (max_cycles - 1 - apu_cycles0) >> !gb->cgb_double_speed;
+    if (max_ticks > 0x3FFF) max_ticks = 0x3FFF; // The most the other limits allow
+    const uint32_t left = clock_rate - 1 - sample_cycles0;
+    if ((uint64_t)max_ticks * gb->ff_sample_increment > left) { // Usually false, and cheaper than the division
+        max_ticks = left / gb->ff_sample_increment;
+    }
+    /* Ticks after c cycles = ceil((div_cycles + c) / 4) when positive */
+    const uint32_t budget = max_ticks * 4 - gb->div_cycles;
+    if (budget >= event_budget) return event_budget;
+    gb->ff_apu_slack = event_budget - budget;
+    return budget;
+}
+
 static uint32_t ff_compute_budget(GB_gameboy_t *gb)
 {
     GB_ff_sync(gb);
     gb->ff_halt_budget = 0;
-    if (gb->speed_switch_countdown || gb->speed_switch_freeze) return 0;
+    gb->ff_apu_slack = 0;
+    if (gb->speed_switch_countdown | gb->speed_switch_freeze | gb->stopped) return 0;
     if (gb->speed_switch_halt_countdown < 0) return 0;
-    if (gb->stopped) return 0;
-    if (!gb->joypad_is_stable || gb->inputs_changed) return 0; // GB_joypad_run must stay an early-out; setters invalidate
+    if (!gb->joypad_is_stable | gb->inputs_changed) return 0; // GB_joypad_run must stay an early-out; setters invalidate
     if (gb->printer_callback || gb->printer_done_callback || gb->accessory == GB_ACCESSORY_PRINTER) return 0;
     if (gb->apu_output.output_file && gb->apu_output.output_format == GB_AUDIO_FORMAT_VGM) return 0;
     if (gb->cartridge_type->mbc_type == GB_CAMERA) return 0;
     if (gb->dma_current_dest != 0xA1) return 0; // GB_dma_run must stay an early-out
     if (gb->tima_reload_state != GB_TIMA_RUNNING || gb->div_state != 2 || gb->apu.pending_envelope_tick) return 0;
-    if (GB_apu_flags_need_run(gb)) return 0;
     
     const bool double_speed = gb->cgb_double_speed;
     uint32_t budget = UINT32_MAX;
@@ -546,15 +576,6 @@ static uint32_t ff_compute_budget(GB_gameboy_t *gb)
         }
     }
     
-    /* GB_apu_run(gb, false) must stay an early-out */
-    if (gb->apu_output.cycles_since_render > gb->apu_output.max_cycles_per_sample) return 0;
-    const uint32_t max_cycles = gb->apu_output.max_cycles_per_sample - gb->apu_output.cycles_since_render;
-    const uint16_t apu_cycles0 = gb->apu.apu_cycles;
-    const unsigned sample_cycles0 = gb->apu_output.sample_cycles;
-    const unsigned clock_rate = gb->clock_rate;
-    if (apu_cycles0 >= max_cycles || sample_cycles0 >= clock_rate) return 0;
-    const unsigned sample_increment = (gb->apu_output.sample_rate << !double_speed) << 1;
-    
     /* timers_run: DIV ticks (4-cycle steps of its state machine) must not raise an event.
        Ticks are 1-based; an event on tick s allows s - 1 ticks. */
     const int32_t div_cycles0 = gb->div_cycles;
@@ -579,14 +600,6 @@ static uint32_t ff_compute_budget(GB_gameboy_t *gb)
     }
 #undef FIRST_CROSSING
     {
-        uint32_t t = (max_cycles - 1 - apu_cycles0) >> !double_speed;
-        if (t < max_ticks) max_ticks = t;
-    }
-    if (sample_increment) {
-        uint32_t t = (clock_rate - 1 - sample_cycles0) / sample_increment;
-        if (t < max_ticks) max_ticks = t;
-    }
-    {
         /* Ticks after c cycles = ceil((div_cycles0 + c) / 4) when positive */
         uint32_t b = max_ticks * 4 - div_cycles0;
         if (b < budget) budget = b;
@@ -595,15 +608,17 @@ static uint32_t ff_compute_budget(GB_gameboy_t *gb)
     /* Values advance_cycles_fast needs; they cannot change without an invalidation */
     gb->ff_tima_shift = tima_bit? __builtin_ctz(tima_bit) + 1 : 31;
     gb->ff_serial_shift = serial_mask? __builtin_ctz(serial_mask) + 1 : 31;
-    gb->ff_sample_increment = sample_increment;
+    gb->ff_sample_increment = (gb->apu_output.sample_rate << !double_speed) << 1;
     gb->ff_ir_active = ir_active;
     gb->ff_rtc_running = rtc_running;
     gb->ff_display_limit = GB_display_wake_limit(gb);
+    budget = ff_limit_to_apu(gb, budget);
     if (unlikely(gb->speed_switch_halt_countdown)) {
         /* The halt after a speed switch: only GB_halt_fast_forward (see ff_apply_calls) advances
            the countdown; it must not reach 0 within the budget */
         uint32_t b = gb->speed_switch_halt_countdown - 1;
         gb->ff_halt_budget = budget < b? budget : b;
+        gb->ff_apu_slack = 0;
         return 0;
     }
     return budget;
@@ -638,10 +653,9 @@ void GB_ff_flush(GB_gameboy_t *gb)
     gb->ff_calls = gb->ff_ticks = gb->ff_elapsed = gb->ff_run_mark = gb->ff_display_mark = 0;
 }
 
-/* Exactly the effects of a GB_advance_cycles call within the budget. The PPU is not part of the
-   budget: GB_display_run runs as usual (it has its own sleeping fast path). Nothing the budget
-   depends on is changed by the PPU, except through user callbacks, which invalidate. */
-static inline __attribute__((always_inline)) void advance_cycles_fast(GB_gameboy_t *gb, uint8_t cycles)
+/* The effects of a GB_advance_cycles call within the budget on everything but the APU and the PPU.
+   Returns the cycles in 8MHz units. */
+static inline __attribute__((always_inline)) unsigned advance_counters(GB_gameboy_t *gb, uint8_t cycles)
 {
     gb->ff_budget -= cycles;
     gb->dma_cycles = cycles;
@@ -679,6 +693,15 @@ static inline __attribute__((always_inline)) void advance_cycles_fast(GB_gameboy
             gb->data_bus_decay_countdown -= shifted;
         }
     }
+    return shifted;
+}
+
+/* Exactly the effects of a GB_advance_cycles call within the budget. The PPU is not part of the
+   budget: GB_display_run runs as usual (it has its own sleeping fast path). Nothing the budget
+   depends on is changed by the PPU, except through user callbacks, which invalidate. */
+static inline __attribute__((always_inline)) void advance_cycles_fast(GB_gameboy_t *gb, uint8_t cycles)
+{
+    const unsigned shifted = advance_counters(gb, cycles);
     /* GB_display_run(gb, shifted, false); the budget guarantees the conditions of
        GB_display_run_is_trivial other than the wake limit */
 #ifdef GB_FF_CHECK
@@ -696,6 +719,53 @@ static inline __attribute__((always_inline)) void advance_cycles_fast(GB_gameboy
     }
 }
 
+/* Exactly the effects of a GB_advance_cycles call that only passes the budget's APU limits: as
+   advance_cycles_full, without the units that the other limits keep idle. Also sets the next budget. */
+static noinline void advance_cycles_apu(GB_gameboy_t *gb, uint8_t cycles)
+{
+    const uint32_t event_budget = gb->ff_budget + gb->ff_apu_slack - cycles;
+    const unsigned shifted = advance_counters(gb, cycles);
+    gb->ff_display_mark += shifted; // The PPU accounts for this call's cycles itself
+    GB_ff_sync(gb);
+    
+    /* apu_run_full invalidates the budget once, when it starts. Any more, and a user callback changed
+       something. */
+    uint32_t invalidations = gb->ff_invalidations;
+    GB_apu_run(gb, false);
+    if (likely(gb->ff_invalidations - invalidations <= 1)) {
+        invalidations = gb->ff_invalidations;
+        /* The cached PPU wake limit still holds */
+        if (gb->display_cycles + (int32_t)shifted < gb->ff_display_limit) {
+            GB_display_run_trivial(gb, shifted);
+        }
+        else {
+            GB_display_run_wake(gb, shifted);
+            gb->ff_display_limit = GB_display_wake_limit(gb);
+        }
+        if (likely(gb->ff_invalidations == invalidations)) {
+            /* The other limits did not change, they only came closer */
+            gb->ff_budget = ff_limit_to_apu(gb, event_budget);
+            gb->ff_stale = false;
+#ifdef GB_FF_CHECK
+            const uint32_t budget = gb->ff_budget, slack = gb->ff_apu_slack;
+            const int32_t display_limit = gb->ff_display_limit;
+            const uint32_t full_budget = ff_compute_budget(gb);
+            if (budget > full_budget || budget + slack > full_budget + gb->ff_apu_slack || display_limit != gb->ff_display_limit) {
+                fprintf(stderr, "FF_CHECK: budget after an APU run too large\n"); __builtin_trap();
+            }
+            gb->ff_apu_slack = slack;
+#endif
+            return;
+        }
+    }
+    else {
+        GB_display_run(gb, shifted, false);
+    }
+    GB_dma_run(gb);
+    gb->ff_stale = false;
+    gb->ff_budget = ff_compute_budget(gb);
+}
+
 static void advance_cycles_full(GB_gameboy_t *gb, uint8_t cycles);
 
 void GB_advance_cycles(GB_gameboy_t *gb, uint8_t cycles)
@@ -711,6 +781,10 @@ void GB_advance_cycles(GB_gameboy_t *gb, uint8_t cycles)
             advance_cycles_fast(gb, cycles);
             return;
         }
+    }
+    if (likely(cycles <= gb->ff_budget + gb->ff_apu_slack)) {
+        advance_cycles_apu(gb, cycles);
+        return;
     }
     advance_cycles_full(gb, cycles);
     gb->ff_stale = false;

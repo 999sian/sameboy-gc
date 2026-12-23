@@ -27,6 +27,7 @@ void GB_update_dmg_palette(GB_gameboy_t *gb)
         // LCD off color
         gb->background_palettes_rgb[4] =
         gb->rgb_encode_callback(gb, palette->colors[4].r, palette->colors[4].g, palette->colors[4].b);
+        gb->bg_pairs_dirty = 0xFF;
     }
 }
 
@@ -485,6 +486,9 @@ void GB_palette_changed(GB_gameboy_t *gb, bool background_palette, uint8_t index
     uint16_t color = palette_data[index & ~1] | (palette_data[index | 1] << 8);
 
     (background_palette? gb->background_palettes_rgb : gb->object_palettes_rgb)[index / 2] = GB_convert_rgb15(gb, color, false);
+    if (background_palette) {
+        gb->bg_pairs_dirty |= 1 << (index / 8);
+    }
 }
 
 void GB_set_color_correction_mode(GB_gameboy_t *gb, GB_color_correction_mode_t mode)
@@ -613,7 +617,7 @@ static inline uint8_t oam_read(GB_gameboy_t *gb, uint8_t addr)
     return gb->oam[addr];
 }
 
-static void add_object_from_index(GB_gameboy_t *gb, unsigned index)
+static noinline void add_object_from_index(GB_gameboy_t *gb, unsigned index)
 {
     /* Speed patch: common case (no OAM DMA, OAM not blocked), with oam_read and the DMA checks
        below resolved for that case. */
@@ -675,6 +679,27 @@ static void add_object_from_index(GB_gameboy_t *gb, unsigned index)
         gb->objects_y[j] = gb->mode2_y_bus;
         gb->n_visible_objs++;
     }
+}
+
+/* add_object_from_index for objects 0 to 38 in a row, without OAM DMA and with OAM not blocked */
+static void add_objects_before_last(GB_gameboy_t *gb)
+{
+    const uint8_t *oam = gb->oam;
+    /* On this line if 0 <= line + 16 - y < height; the unsigned compare tests both */
+    const unsigned line = gb->current_line + 16;
+    const unsigned height = (gb->io_registers[GB_IO_LCDC] & GB_LCDC_OBJ_SIZE)? 16 : 8;
+    unsigned i = 0;
+    while (true) {
+        /* Most objects are on other lines. Three per round, to use the time a load takes */
+        unsigned y0 = line - oam[i * 4], y1 = line - oam[i * 4 + 4], y2 = line - oam[i * 4 + 8];
+        if (unlikely(y0 < height)) add_object_from_index(gb, i);
+        if (unlikely(y1 < height)) add_object_from_index(gb, i + 1);
+        if (unlikely(y2 < height)) add_object_from_index(gb, i + 2);
+        i += 3;
+        if (i == 39) break;
+    }
+    gb->mode2_y_bus = oam[38 * 4];
+    gb->mode2_x_bus = oam[38 * 4 + 1];
 }
 
 static void render_pixel_if_possible(GB_gameboy_t *gb)
@@ -1334,74 +1359,326 @@ static void a4_check_end(GB_gameboy_t *gb)
 }
 #endif
 
+/* The values render_line needs to find a tile's row, constant for all tiles of the background (or of
+   the window) on a line */
+typedef struct {
+    const uint8_t *map_row;   // The row of 32 tile indexes; their attributes are 0x2000 later
+    const uint8_t *tile_data; // The row y of tile 0, after the index was XORed with index_xor
+    unsigned index_xor;
+    signed y_flip;            // Added to a tile address to get to the row of the Y flipped tile
+    bool cgb;
+} GB_tile_row_t;
+
+static inline __attribute__((always_inline)) void init_tile_row(const GB_gameboy_t *gb, GB_tile_row_t *t, uint16_t map, uint8_t y)
+{
+    t->map_row = gb->vram + map + y / 8 * 32;
+    /* Signed indexes start at 0x1000: with bit 7 flipped, that is 0x800 plus an unsigned index */
+    bool unsigned_index = gb->io_registers[GB_IO_LCDC] & GB_LCDC_TILE_SEL;
+    t->index_xor = unsigned_index? 0 : 0x80;
+    const unsigned row = (y & 7) * 2;
+    t->tile_data = gb->vram + (unsigned_index? 0 : 0x800) + row;
+    t->y_flip = 14 - row * 2;
+    t->cgb = GB_is_cgb(gb);
+}
+
+/* The low bits of a tile row in the high byte, the high bits in the low byte */
+static inline __attribute__((always_inline)) unsigned read_tile_row(const uint8_t *data)
+{
+    return data[0] << 8 | data[1];
+}
+
+/* Both bytes at once */
+static inline unsigned flip_tile_row(unsigned x)
+{
+    x = ((x >> 1) & 0x5555) | ((x & 0x5555) << 1);
+    x = ((x >> 2) & 0x3333) | ((x & 0x3333) << 2);
+    return ((x >> 4) & 0x0F0F) | ((x & 0x0F0F) << 4);
+}
+
+/* A single tile, with X flip applied */
+static inline unsigned fetch_tile_row(const GB_tile_row_t *t, unsigned tile_x, unsigned *attributes)
+{
+    const uint8_t *map = t->map_row + (tile_x & 0x1F);
+    unsigned a = t->cgb? map[0x2000] : 0;
+    const uint8_t *data = t->tile_data + (map[0] ^ t->index_xor) * 0x10;
+    if (a & 8) data += 0x2000;
+    if (a & 0x40) data += t->y_flip;
+    *attributes = a;
+    unsigned row = read_tile_row(data);
+    return (a & 0x20)? flip_tile_row(row) : row;
+}
+
+/* `used` has a bit for each palette the line can use. The others stay dirty, so BGP effects on a DMG
+   cost one palette and not eight. */
+static noinline void update_bg_pairs(GB_gameboy_t *gb, uint8_t bgp, uint8_t used)
+{
+    if (gb->bg_pairs_bgp != bgp) {
+        gb->bg_pairs_bgp = bgp;
+        gb->bg_pairs_dirty = 0xFF;
+    }
+    unsigned dirty = gb->bg_pairs_dirty & used;
+    gb->bg_pairs_dirty &= ~used;
+    nounroll for (unsigned palette = 0; palette < 8; palette++, dirty >>= 1) {
+        if (!(dirty & 1)) continue;
+        uint32_t colors[4];
+        nounroll for (unsigned i = 0; i < 4; i++) {
+            /* i has the high bit first here, like the index below */
+            colors[i] = gb->background_palettes_rgb[palette * 4 + ((bgp >> (((i & 1) << 2) | (i & 2))) & 3)];
+        }
+        nounroll for (unsigned i = 0; i < 16; i++) {
+            gb->bg_pairs[palette][i].pixels[0] = colors[((i >> 3) & 1) << 1 | ((i >> 1) & 1)];
+            gb->bg_pairs[palette][i].pixels[1] = colors[((i >> 2) & 1) << 1 | (i & 1)];
+        }
+    }
+}
+
+/* The screen is only aligned to one pixel. A Gekko handles an lfd or stfd that is aligned to 4 bytes in
+   hardware. */
+typedef typeof(((GB_pixel_pair_t *)0)->both) __attribute__((may_alias, aligned(4))) unaligned_pair_t;
+
+/* Pixels 2n and 2n + 1 of a tile row: their bits are already next to each other in both bytes, so an
+   offset into the table is two rotates and masks. n is a constant. */
+#ifdef __PPC__
+/* GCC does not see that the second one can be an insert, and uses three instructions */
+#define PAIR_OFFSET(row, n) ({\
+    unsigned _offset = ((row) >> (9 - (n) * 2)) & 0x60;\
+    __asm__ ("rlwimi %0,%1,%2,27,28" : "+r" (_offset) : "r" (row), "n" ((29 + (n) * 2) & 31));\
+    _offset;\
+})
+#else
+#define PAIR_OFFSET(row, n) ((((row) >> (9 - (n) * 2)) & 0x60) | ((((row) << 3) >> (6 - (n) * 2)) & 0x18))
+#endif
+#define PAIR(pairs, row, n) (((const GB_pixel_pair_t *)((const uint8_t *)(pairs) + PAIR_OFFSET(row, n)))->both)
+
+/* The leftmost `count` pixels (1 to 8) of a tile row */
+static inline uint32_t *draw_partial_tile(uint32_t *p, const GB_pixel_pair_t *pairs, unsigned row, unsigned count)
+{
+    if (count & 8) {
+        ((unaligned_pair_t *)p)[0] = PAIR(pairs, row, 0);
+        ((unaligned_pair_t *)p)[1] = PAIR(pairs, row, 1);
+        ((unaligned_pair_t *)p)[2] = PAIR(pairs, row, 2);
+        ((unaligned_pair_t *)p)[3] = PAIR(pairs, row, 3);
+        return p + 8;
+    }
+    if (count & 4) {
+        ((unaligned_pair_t *)p)[0] = PAIR(pairs, row, 0);
+        ((unaligned_pair_t *)p)[1] = PAIR(pairs, row, 1);
+        p += 4;
+        row <<= 4;
+    }
+    if (count & 2) {
+        *(unaligned_pair_t *)p = PAIR(pairs, row, 0);
+        p += 2;
+        row <<= 2;
+    }
+    if (count & 1) {
+        *p++ = ((const GB_pixel_pair_t *)((const uint8_t *)pairs + PAIR_OFFSET(row, 0)))->pixels[0];
+    }
+    return p;
+}
+
+static inline __attribute__((always_inline)) void draw_tile(uint32_t *p, const GB_pixel_pair_t *pairs, unsigned row)
+{
+    ((unaligned_pair_t *)p)[0] = PAIR(pairs, row, 0);
+    ((unaligned_pair_t *)p)[1] = PAIR(pairs, row, 1);
+    ((unaligned_pair_t *)p)[2] = PAIR(pairs, row, 2);
+    ((unaligned_pair_t *)p)[3] = PAIR(pairs, row, 3);
+}
+
+/* `count` whole tiles, not wrapping around the map. Two versions, as only the CGB has attributes */
+static inline __attribute__((always_inline)) void draw_tiles(const GB_tile_row_t *t, const GB_pixel_pair_t *pairs, uint32_t *p, unsigned tile_x, unsigned count, const bool cgb)
+{
+    const uint8_t *map = t->map_row + tile_x;
+    const uint8_t *tile_data = t->tile_data;
+    const unsigned index_xor = t->index_xor;
+#ifdef __GNUC__
+    /* Keeps the table's address in a register. Otherwise GCC adds its large offset in gb to every pair */
+    __asm__ ("" : "+r" (pairs));
+#endif
+    do {
+        signed offset = (*map ^ index_xor) << 4; // Signed, as the Y flip can make it negative
+        if (!cgb) {
+            draw_tile(p, pairs, read_tile_row(tile_data + offset));
+        }
+        else {
+            const unsigned attributes = map[0x2000];
+            const GB_pixel_pair_t *tile_pairs = pairs + (attributes & 7) * 16;
+            offset |= (attributes & 8) << 10;
+            if (likely(!(attributes & 0x60))) {
+                draw_tile(p, tile_pairs, read_tile_row(tile_data + offset));
+            }
+            else {
+                if (attributes & 0x40) offset += t->y_flip;
+                unsigned row = read_tile_row(tile_data + offset);
+                if (attributes & 0x20) row = flip_tile_row(row);
+                draw_tile(p, tile_pairs, row);
+            }
+        }
+        p += 8;
+        map++;
+    } while (--count);
+}
+
+/* Draws `width` pixels (at least 1) starting `skip` (0 to 7) pixels into tile_x. Returns the index of the
+   tile after the last one drawn. */
+static unsigned draw_tile_span(GB_gameboy_t *gb, const GB_tile_row_t *t, uint32_t *p, unsigned tile_x, unsigned skip, unsigned width)
+{
+    unsigned attributes, row;
+    if (skip) {
+        unsigned count = 8 - skip;
+        if (count > width) count = width;
+        row = fetch_tile_row(t, tile_x++, &attributes);
+        p = draw_partial_tile(p, gb->bg_pairs[attributes & 7], row << skip, count);
+        width -= count;
+    }
+    unsigned tiles = width / 8;
+    while (tiles) {
+        tile_x &= 0x1F;
+        unsigned count = 0x20 - tile_x;
+        if (count > tiles) count = tiles;
+        if (t->cgb) {
+            draw_tiles(t, gb->bg_pairs[0], p, tile_x, count, true);
+        }
+        else {
+            draw_tiles(t, gb->bg_pairs[0], p, tile_x, count, false);
+        }
+        p += count * 8;
+        tile_x += count;
+        tiles -= count;
+    }
+    if (width & 7) {
+        row = fetch_tile_row(t, tile_x++, &attributes);
+        draw_partial_tile(p, gb->bg_pairs[attributes & 7], row, width & 7);
+    }
+    return tile_x;
+}
+
+/* Which of the 8 pixels from pixel x of the map row hide an object that is (or is not) behind the
+   background. The leftmost pixel is bit 7. */
+static inline unsigned hiding_pixels(const GB_tile_row_t *t, unsigned x, bool behind)
+{
+    unsigned ret = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned attributes, row;
+        ret <<= 8;
+        /* Without BG priority on either side, no need for the tile data */
+        if (behind || (t->map_row[0x2000 + ((x / 8 + i) & 0x1F)] & 0x80)) {
+            row = fetch_tile_row(t, x / 8 + i, &attributes);
+            ret |= (row | row >> 8) & 0xFF;
+        }
+    }
+    return (ret >> (8 - (x & 7))) & 0xFF;
+}
+
+/* Draws the line's objects over the background. bg is NULL if it does not hide objects; the window, if
+   any, starts at window_x (160 or more if there is none). */
+static void draw_objects(GB_gameboy_t *gb, uint32_t *line, const GB_tile_row_t *bg, const GB_tile_row_t *window, unsigned window_x)
+{
+    /* The winning object on a pixel is the first one here that is not transparent, even if the
+       background then hides it */
+    uint8_t order[10];
+    unsigned count = gb->n_visible_objs;
+    if (gb->object_priority == GB_OBJECT_PRIORITY_X) {
+        nounroll for (unsigned i = 0; i < count; i++) {
+            order[i] = gb->visible_objs[count - 1 - i];
+        }
+    }
+    else {
+        /* By OAM index */
+        nounroll for (unsigned i = 0; i < count; i++) {
+            unsigned index = gb->visible_objs[count - 1 - i], j = i;
+            nounroll for (; j && order[j - 1] > index; j--) {
+                order[j] = order[j - 1];
+            }
+            order[j] = index;
+        }
+    }
+    
+    uint32_t taken_words[6] = {0,}; // One bit per pixel, starting 8 pixels left of the screen
+    uint8_t *taken = (uint8_t *)taken_words;
+    const object_t *objects = (const object_t *)&gb->oam;
+    
+    nounroll for (unsigned i = 0; i < count; i++) {
+        const object_t *object = &objects[order[i]];
+        const unsigned x = object->x, flags = object->flags;
+        if (x >= 168) continue;
+        
+        unsigned row = read_tile_row(gb->vram + get_object_line_address(gb, object->y, object->tile, flags));
+        if (!row) continue;
+        if (flags & 0x20) {
+            row = flip_tile_row(row);
+        }
+        
+        const unsigned opaque = (row | row >> 8) & 0xFF, shift = 8 - (x & 7);
+        uint8_t *t = taken + x / 8;
+        const unsigned old_taken = t[0] << 8 | t[1], new_taken = old_taken | opaque << shift;
+        t[0] = new_taken >> 8;
+        t[1] = new_taken;
+        unsigned draw = opaque & ~(old_taken >> shift);
+        
+        /* Off the edges */
+        if (unlikely(x < 8)) draw &= 0xFF >> (8 - x);
+        if (unlikely(x > 160)) draw &= 0xFF00 >> (168 - x);
+        if (!draw) continue;
+        
+        if (bg && ((flags & 0x80) || bg->cgb)) {
+            const signed screen_x = x - 8;
+            unsigned hidden = 0;
+            if (screen_x < (signed)window_x) {
+                hidden = hiding_pixels(bg, gb->io_registers[GB_IO_SCX] + screen_x, flags & 0x80);
+            }
+            if (window_x < WIDTH && screen_x + 7 >= (signed)window_x) {
+                unsigned window_pixels = 0xFF;
+                if (screen_x < (signed)window_x) window_pixels >>= window_x - screen_x;
+                hidden = (hidden & ~window_pixels) | (hiding_pixels(window, screen_x - window_x, flags & 0x80) & window_pixels);
+            }
+            draw &= ~hidden;
+            if (!draw) continue;
+        }
+        
+        const uint32_t *palette;
+        uint32_t mapped[4];
+        if (gb->cgb_mode) {
+            palette = gb->object_palettes_rgb + (flags & 7) * 4;
+        }
+        else {
+            const unsigned obp = gb->io_registers[(flags & 0x10)? GB_IO_OBP1 : GB_IO_OBP0];
+            palette = gb->object_palettes_rgb + ((flags & 0x10)? 4 : 0);
+            mapped[1] = palette[(obp >> 2) & 3];
+            mapped[2] = palette[(obp >> 4) & 3];
+            mapped[3] = palette[(obp >> 6) & 3];
+            palette = mapped;
+        }
+        
+        uint32_t *p = line + (signed)(x - 8);
+#define DRAW_PIXEL(n) if (draw & (0x80 >> (n))) p[n] = palette[((row >> (15 - (n))) & 1) | (((row << 1) >> (7 - (n))) & 2)]
+        DRAW_PIXEL(0);
+        DRAW_PIXEL(1);
+        DRAW_PIXEL(2);
+        DRAW_PIXEL(3);
+        DRAW_PIXEL(4);
+        DRAW_PIXEL(5);
+        DRAW_PIXEL(6);
+        DRAW_PIXEL(7);
+#undef DRAW_PIXEL
+    }
+}
+
 static void render_line(GB_gameboy_t *gb)
 {
     if (gb->disable_rendering) return;
     if (!gb->screen) return;
     if (gb->current_line > 144) return; // Corrupt save state
     
-    struct {
-        unsigned pixel:2; // Color, 0-3
-        unsigned priority:6; // Object priority – 0 in DMG, OAM index in CGB
-        unsigned palette:3; // Palette, 0 - 7 (CGB); 0-1 in DMG (or just 0 for BG)
-        bool bg_priority:1; // BG priority bit
-    } _object_buffer[160 + 16]; // allocate extra to avoid per pixel checks
-    static const uint8_t empty_object_buffer[sizeof(_object_buffer)];
-    const typeof(_object_buffer[0]) *object_buffer;
-    
-    if (gb->n_visible_objs && !gb->objects_disabled && (gb->io_registers[GB_IO_LCDC] & GB_LCDC_OBJ_EN)) {
-        object_buffer = &_object_buffer[0];
-        object_t *objects = (object_t *) &gb->oam;
-        memset(_object_buffer, 0, sizeof(_object_buffer));
-
-        while (gb->n_visible_objs) {
-            unsigned object_index = gb->visible_objs[gb->n_visible_objs - 1];
-            unsigned priority = (gb->object_priority == GB_OBJECT_PRIORITY_X)? 0 : object_index;
-            const object_t *object = &objects[object_index];
-            gb->n_visible_objs--;
-            
-            uint16_t line_address = get_object_line_address(gb, object->y, object->tile, object->flags);
-            uint8_t data0 = gb->vram[line_address];
-            uint8_t data1 = gb->vram[line_address + 1];
-            if (gb->n_visible_objs == 0) {
-                gb->data_for_sel_glitch = data1;
-            }
-            if (object->flags & 0x20) {
-                data0 = flip(data0);
-                data1 = flip(data1);
-            }
-
-            typeof(_object_buffer[0]) *p = _object_buffer + object->x;
-            if (object->x >= 168) {
-                continue;
-            }
-            unrolled for (unsigned x = 0; x < 8; x++) {
-                unsigned pixel = (data0 >> 7) | ((data1 >> 7) << 1);
-                data0 <<= 1;
-                data1 <<= 1;
-                if (pixel && (!p->pixel || priority < p->priority)) {
-                    p->pixel = pixel;
-                    p->priority = priority;
-                    
-                    if (gb->cgb_mode) {
-                        p->palette = object->flags & 0x7;
-                    }
-                    else {
-                        p->palette = (object->flags & 0x10) >> 4;
-                    }
-                    p->bg_priority = object->flags & 0x80;
-                }
-                p++;
-            }
-        }
-    }
-    else {
-        object_buffer = (const void *)empty_object_buffer;
+    const uint8_t lcdc = gb->io_registers[GB_IO_LCDC];
+    const bool has_objects = gb->n_visible_objs && !gb->objects_disabled && (lcdc & GB_LCDC_OBJ_EN);
+    if (has_objects) {
+        /* The last object fetched */
+        const object_t *object = &((const object_t *)&gb->oam)[gb->visible_objs[0]];
+        gb->data_for_sel_glitch = gb->vram[get_object_line_address(gb, object->y, object->tile, object->flags) + 1];
     }
     
-    
-    uint32_t *restrict p = gb->screen;
-    typeof(object_buffer[0]) *object_buffer_pointer = object_buffer + 8;
+    uint32_t *p = gb->screen;
     if (gb->border_mode == GB_BORDER_ALWAYS) {
         p += (BORDERED_WIDTH - (WIDTH)) / 2 + BORDERED_WIDTH * (BORDERED_HEIGHT - LINES) / 2;
         p += BORDERED_WIDTH * gb->current_line;
@@ -1410,118 +1687,59 @@ static void render_line(GB_gameboy_t *gb)
         p += WIDTH * gb->current_line;
     }
     
-    if (unlikely(gb->background_disabled) || (!gb->cgb_mode && !(gb->io_registers[GB_IO_LCDC] & GB_LCDC_BG_EN))) {
-        uint32_t bg = gb->background_palettes_rgb[gb->cgb_mode? 0 : (gb->io_registers[GB_IO_BGP] & 3)];
-        for (unsigned i = 160; i--;) {
-            if (unlikely(object_buffer_pointer->pixel)) {
-                uint8_t pixel = object_buffer_pointer->pixel;
-                if (!gb->cgb_mode) {
-                    pixel = ((gb->io_registers[GB_IO_OBP0 + object_buffer_pointer->palette] >> (pixel << 1)) & 3);
-                }
-                *(p++) = gb->object_palettes_rgb[pixel + (object_buffer_pointer->palette & 7) * 4];
-            }
-            else {
-                *(p++) = bg;
-            }
-            object_buffer_pointer++;
+    if (unlikely(gb->background_disabled) || (!gb->cgb_mode && !(lcdc & GB_LCDC_BG_EN))) {
+        uint32_t color = gb->background_palettes_rgb[gb->cgb_mode? 0 : (gb->io_registers[GB_IO_BGP] & 3)];
+        for (unsigned i = 0; i < WIDTH; i++) {
+            p[i] = color;
+        }
+        if (has_objects) {
+            draw_objects(gb, p, NULL, NULL, WIDTH);
+            gb->n_visible_objs = 0;
         }
         return;
     }
     
-    unsigned pixels = 0;
-    uint8_t tile_x = gb->io_registers[GB_IO_SCX] / 8;
-    unsigned fractional_scroll = gb->io_registers[GB_IO_SCX] & 7;
-    uint16_t map = 0x1800;
-    if (gb->io_registers[GB_IO_LCDC] & GB_LCDC_BG_MAP) {
-        map = 0x1C00;
+    const uint8_t bgp = gb->cgb_mode? 0xE4 : gb->io_registers[GB_IO_BGP];
+    const uint8_t used_palettes = GB_is_cgb(gb)? 0xFF : 1;
+    if (unlikely((gb->bg_pairs_dirty & used_palettes) || gb->bg_pairs_bgp != bgp)) {
+        update_bg_pairs(gb, bgp, used_palettes);
     }
+    
+    /* Without a window, or with WX past the screen or below 7 (which never matches), window_x is at
+       least 160 */
+    unsigned window_x = WIDTH;
+    if (gb->wy_triggered && (lcdc & GB_LCDC_WIN_ENABLE)) {
+        window_x = (unsigned)gb->io_registers[GB_IO_WX] - 7;
+        if (window_x > WIDTH) window_x = WIDTH;
+    }
+    
+    const uint8_t scx = gb->io_registers[GB_IO_SCX];
+    GB_tile_row_t bg, window;
+    /* Of the background, or of the window once it starts */
+    uint16_t map = (lcdc & GB_LCDC_BG_MAP)? 0x1C00 : 0x1800;
     uint8_t y = gb->current_line + gb->io_registers[GB_IO_SCY];
+    unsigned tile_x = 0, last_width = WIDTH + (scx & 7);
+    init_tile_row(gb, &bg, map, y);
+    if (window_x) {
+        tile_x = draw_tile_span(gb, &bg, p, scx / 8, scx & 7, window_x);
+    }
+    if (window_x < WIDTH) {
+        map = (lcdc & GB_LCDC_WIN_MAP)? 0x1C00 : 0x1800;
+        y = ++gb->window_y;
+        init_tile_row(gb, &window, map, y);
+        last_width = WIDTH - window_x;
+        tile_x = draw_tile_span(gb, &window, p + window_x, 0, 0, last_width);
+    }
+    
+    if (has_objects) {
+        draw_objects(gb, p, (lcdc & GB_LCDC_BG_EN)? &bg : NULL, &window, window_x);
+        gb->n_visible_objs = 0;
+    }
+    
+    /* As if the last tile, 1 to 8 pixels wide, was just fetched and the next one is being fetched */
+    gb->fetcher_state = last_width & 7;
     uint8_t attributes;
-    uint8_t data0, data1;
-    get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
-    
-#define DO_PIXEL() \
-uint8_t pixel = (data0 >> 7) | ((data1 >> 7) << 1);\
-data0 <<= 1;\
-data1 <<= 1;\
-\
-if (unlikely(object_buffer_pointer->pixel) && (pixel == 0 || !(object_buffer_pointer->bg_priority || (attributes & 0x80)) || !(gb->io_registers[GB_IO_LCDC] & GB_LCDC_BG_EN))) {\
-    pixel = object_buffer_pointer->pixel;\
-    if (!gb->cgb_mode) {\
-        pixel = ((gb->io_registers[GB_IO_OBP0 + object_buffer_pointer->palette] >> (pixel << 1)) & 3);\
-    }\
-    *(p++) = gb->object_palettes_rgb[pixel + (object_buffer_pointer->palette & 7) * 4];\
-}\
-else {\
-    if (!gb->cgb_mode) {\
-        pixel = ((gb->io_registers[GB_IO_BGP] >> (pixel << 1)) & 3);\
-    }\
-    *(p++) = gb->background_palettes_rgb[pixel + (attributes & 7) * 4];\
-}\
-pixels++;\
-object_buffer_pointer++\
-    
-    // First 1-8 pixels
-    data0 <<= fractional_scroll;
-    data1 <<= fractional_scroll;
-    bool check_window = gb->wy_triggered && (gb->io_registers[GB_IO_LCDC] & GB_LCDC_WIN_ENABLE);
-    nounroll for (unsigned i = fractional_scroll; i < 8; i++) {
-        if (check_window && gb->io_registers[GB_IO_WX] == pixels + 7) {
-activate_window:
-            check_window = false;
-            map = gb->io_registers[GB_IO_LCDC] & GB_LCDC_WIN_MAP? 0x1C00 : 0x1800;
-            tile_x = -1;
-            y = ++gb->window_y;
-            break;
-        }
-        DO_PIXEL();
-    }
-    tile_x++;
-    
-    if (!check_window && object_buffer == (const void *)empty_object_buffer) {
-        /* Speed patch: no objects and no window check on the rest of this line, so DO_PIXEL reduces
-           to a palette lookup. Same pixels, same tile sequence, same final state as the loop below. */
-        uint8_t bgp_map[4];
-        for (unsigned k = 0; k < 4; k++) {
-            bgp_map[k] = gb->cgb_mode? k : ((gb->io_registers[GB_IO_BGP] >> (k << 1)) & 3);
-        }
-        while (pixels < 160 - 8) {
-            get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
-            const uint32_t *pal = gb->background_palettes_rgb + (attributes & 7) * 4;
-            unrolled for (unsigned i = 0; i < 8; i++) {
-                *(p++) = pal[bgp_map[((data0 >> 7) & 1) | ((data1 >> 6) & 2)]];
-                data0 <<= 1;
-                data1 <<= 1;
-            }
-            pixels += 8;
-            object_buffer_pointer += 8;
-            tile_x++;
-        }
-    }
-    
-    while (pixels < 160 - 8) {
-        get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
-        nounroll for (unsigned i = 0; i < 8; i++) {
-            if (check_window && gb->io_registers[GB_IO_WX] == pixels + 7) {
-                goto activate_window;
-            }
-            DO_PIXEL();
-        }
-        tile_x++;
-    }
-    
-    gb->fetcher_state = (160 - pixels) & 7;
-    get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
-    while (pixels < 160) {
-        if (check_window && gb->io_registers[GB_IO_WX] == pixels + 7) {
-            goto activate_window;
-        }
-        DO_PIXEL();
-    }
-    tile_x++;
-
     get_tile_data(gb, tile_x, y, map, &attributes, gb->current_tile_data, gb->current_tile_data + 1);
-#undef DO_PIXEL
 }
 
 static void render_line_sgb(GB_gameboy_t *gb)
@@ -1751,7 +1969,7 @@ void GB_display_run_wake(GB_gameboy_t *gb, unsigned cycles)
 static noinline void display_run_full(GB_gameboy_t *gb, unsigned cycles, bool force)
 {
     GB_ff_sync_display(gb); // The PPU counters of earlier calls within the running fast-forward (see fastpath.h)
-    gb->ff_display_limit = INT32_MIN; // Recomputed by the running fast-forward (see timing.c)
+    gb->ff_display_limit = GB_DISPLAY_WAKE_NOW; // Recomputed by the running fast-forward (see timing.c)
     if (gb->wy_triggered) {
         gb->wy_check_scheduled = false;
     }
@@ -2024,7 +2242,22 @@ static noinline void display_run_full(GB_gameboy_t *gb, unsigned cycles, bool fo
             if (!GB_is_dma_active(gb) && !gb->oam_ppu_blocked) {
                 GB_BATCHPOINT(gb, display, 5, 80);
             }
-            for (gb->oam_search_index = 0; gb->oam_search_index < 40; gb->oam_search_index++) {
+            gb->oam_search_index = 0;
+            if (likely(gb->display_cycles > 39 * 2 * __state_machine_divisor && gb->dma_current_dest == 0xA1 && !gb->oam_ppu_blocked)) {
+                /* The first 39 iterations would not sleep, so nothing can observe what is between them */
+                gb->display_cycles -= 39 * 2 * __state_machine_divisor;
+                add_objects_before_last(gb);
+                gb->oam_search_index = 39;
+                if (!GB_is_cgb(gb)) {
+                    gb->accessed_oam_row = (38 & ~1) * 4 + 8;
+                }
+                /* From index 37 */
+                gb->vram_read_blocked = !GB_is_cgb(gb);
+                gb->vram_write_blocked = false;
+                gb->cgb_palettes_blocked = false;
+                gb->oam_write_blocked = GB_is_cgb(gb);
+            }
+            for (; gb->oam_search_index < 40; gb->oam_search_index++) {
                 if (GB_is_cgb(gb)) {
                     add_object_from_index(gb, gb->oam_search_index);
                     /* The CGB does not care about the accessed OAM row as there's no OAM bug */

@@ -2098,7 +2098,7 @@ __attribute__((always_inline)) inline void GB_cpu_run(GB_gameboy_t *gb)
         return;
     }
     
-    if (gb->halted && GB_halt_fast_forward(gb)) {
+    if (gb->halted && GB_halt_fast_forward_may_run(gb) && GB_halt_fast_forward(gb)) {
         return;
     }
     

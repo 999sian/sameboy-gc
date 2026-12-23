@@ -62,7 +62,7 @@ static inline __attribute__((always_inline)) void GB_ff_sync_display(GB_gameboy_
 }
 
 /* The running fast-forward budget must be recomputed */
-#define GB_ff_invalidate(gb) do { GB_ff_sync(gb); (gb)->ff_budget = 0; (gb)->ff_stale = true; } while (0)
+#define GB_ff_invalidate(gb) do { GB_ff_sync(gb); (gb)->ff_budget = 0; (gb)->ff_stale = true; (gb)->ff_invalidations++; } while (0)
 
 /* Memory reads that may observe a counter GB_ff_sync applies: TIMA, the APU registers (including
    wave RAM) and PCM12/PCM34 */
@@ -86,13 +86,16 @@ static inline __attribute__((always_inline)) bool GB_display_stays_asleep(GB_gam
            (gb->display_state == 5 && after < 80 * 2);
 }
 
+/* Low enough for any display_cycles, but not so low that subtracting from it overflows */
+#define GB_DISPLAY_WAKE_NOW (INT32_MIN / 2)
+
 /* While the running budget is valid (so the PPU is not stopped), GB_display_run_is_trivial(gb, c)
    holds for display_cycles + c < GB_display_wake_limit(gb). (Writes that set wy_check_scheduled
    invalidate the budget, which recomputes the cached limit.) */
 static inline __attribute__((always_inline)) int32_t GB_display_wake_limit(GB_gameboy_t *gb)
 {
     /* The other conditions of GB_display_run_is_trivial (stopped is excluded by the budget) */
-    if (!(gb->wy_triggered || !gb->wy_check_scheduled) || gb->delayed_glitch_hblank_interrupt) return INT32_MIN;
+    if (!(gb->wy_triggered || !gb->wy_check_scheduled) || gb->delayed_glitch_hblank_interrupt) return GB_DISPLAY_WAKE_NOW;
     int32_t limit;
     if (gb->display_state == 3) limit = gb->mode3_batching_length * 2; // Never 0 in state 3
     else if (gb->display_state == 5) limit = 80 * 2;
@@ -233,6 +236,17 @@ static inline __attribute__((always_inline)) bool GB_write_memory_fast(GB_gamebo
 }
 
 internal unsigned GB_halt_fast_forward(GB_gameboy_t *gb);
+
+/* False if GB_halt_fast_forward is sure to return 0 because the PPU wakes or the budget ends too soon, which
+   is the case for most halted iterations. A CPU iteration takes 4 cycles, which are 4 8MHz cycles in double
+   speed mode and 8 otherwise. With a stale budget, neither limit is known yet; during a speed switch halt,
+   the budget is another one. */
+static inline __attribute__((always_inline)) bool GB_halt_fast_forward_may_run(GB_gameboy_t *gb)
+{
+    return gb->ff_stale ||
+           (gb->ff_display_limit > gb->display_cycles + (8 >> gb->cgb_double_speed) &&
+            (gb->ff_budget >= 4 || gb->speed_switch_halt_countdown));
+}
 /* Track A: if an IF/LY/STAT read deferred a forced PPU sync and the PPU is still in that same batch window,
    do the sync now. Called before anything that can make the PPU's batch-vs-dot-path state observable
    (a key starting to bounce, the IR port starting to sense, a save state). The forced run catches the PPU up

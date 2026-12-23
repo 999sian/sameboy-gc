@@ -182,13 +182,16 @@ typedef enum {
 } GB_audio_format_t;
 
 typedef struct {
+    /* Already multiplied by CH_STEP, the gain of a fully charged DAC, so mixing needs no multiply */
+    int32_t left[GB_BAND_LIMITED_WIDTH * 2], right[GB_BAND_LIMITED_WIDTH * 2];
     struct {
         int32_t left, right;
-    } buffer[GB_BAND_LIMITED_WIDTH * 2], output;
-    uint8_t pos;
+    } output;
+    bool stereo; // If false, `right` and `output.right` are stale; they equal `left` and `output.left`
     GB_sample_t input;
     GB_sample_t last_output;
-    unsigned silence_detection;
+    unsigned silence_detection; // Behind by mixer.period - mixer.countdown while the channel is idle
+    unsigned tail; // Reads until the buffer is all zeros, counted from the start of the mixer's period
 } GB_band_limited_t;
 
 typedef struct {
@@ -212,6 +215,17 @@ typedef struct {
         uint8_t enabled;
     } dac_delay[GB_BAND_LIMITED_WIDTH / 2];
     uint8_t dac_delay_pos;
+    /* The mixer's plan for render_settled (see there). All zeros is a valid "no plan" state. */
+    struct {
+        uint8_t pos; // Read position, common to all band_limited buffers
+        uint8_t busy; // Channels that have to be read every sample; the others are idle
+        uint8_t dac_key; // The DAC state the last sample was rendered with
+        uint8_t dac_settled; // Consecutive samples with this dac_key and every DAC fully (dis)charged
+        uint32_t settled_regs; // The registers that enable DACs while they are all settled, 0 if unknown
+        uint32_t settled_model;
+        uint16_t countdown, period; // Samples left in the plan, and its length
+        uint32_t idle_left, idle_right; // The constant sum of the idle channels
+    } mixer;
     bool channel_muted[GB_N_CHANNELS];
     bool edge_triggered[GB_N_CHANNELS];
 

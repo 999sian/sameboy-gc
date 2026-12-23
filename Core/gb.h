@@ -335,6 +335,17 @@ typedef GB_ENUM(uint8_t, {
     GB_ACCESSORY_WORKBOY,
 }) GB_accessory_t;
 
+/* Two adjacent screen pixels, copied with one 8 byte load and store. On PowerPC the double makes that
+   a single FPU register move (lfd/stfd keep all 64 bits); it is never used as a number. */
+typedef union {
+    uint32_t pixels[2];
+#ifdef __PPC__
+    double both;
+#else
+    uint64_t both;
+#endif
+} GB_pixel_pair_t;
+
 /* When state saving, each section is dumped independently of other sections.
    This allows adding data to the end of the section without worrying about future compatibility.
    Some other changes might be "safe" as well.
@@ -677,6 +688,8 @@ struct GB_gameboy_internal_s {
            counter updates only. Conservative; reset by GB_ff_invalidate whenever state it depends on
            may have changed. Never saved. */
         uint32_t ff_budget;
+        uint32_t ff_apu_slack; // Cycles past ff_budget during which only the APU has something to do
+        uint32_t ff_invalidations; // Counts GB_ff_invalidate
         uint32_t ff_sample_increment;
         /* Calls within the budget not yet applied to the counters that follow from them (GB_ff_sync) */
         uint32_t ff_calls;
@@ -701,6 +714,12 @@ struct GB_gameboy_internal_s {
         uint32_t *screen;
         uint32_t background_palettes_rgb[0x20];
         uint32_t object_palettes_rgb[0x20];
+        /* render_line's view of background_palettes_rgb: both colors of two adjacent pixels, by palette
+           and by the pixels' bits (left low, right low, left high, right high). Rebuilt by
+           update_bg_pairs for the palettes marked in bg_pairs_dirty, or when the BGP mapping changes. */
+        GB_pixel_pair_t bg_pairs[8][16];
+        uint8_t bg_pairs_dirty; // One bit per palette
+        uint8_t bg_pairs_bgp;   // The BGP value they were built with; 0xE4 (no mapping) in CGB mode
         const GB_palette_t *dmg_palette;
         GB_color_correction_mode_t color_correction_mode;
         double light_temperature;

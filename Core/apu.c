@@ -56,78 +56,204 @@ static void __attribute__((constructor)) band_limited_init(void)
     free(master);
 }
 
-static void band_limited_update(GB_band_limited_t *band_limited, const GB_sample_t *input, unsigned phase)
+#define BAND_LIMITED_MASK (GB_BAND_LIMITED_WIDTH * 2 - 1)
+#define SILENCE_LENGTH 4000
+#define DAC_DELAY_LENGTH (GB_BAND_LIMITED_WIDTH / 2)
+
+/* Ends the current plan: brings the counters it left behind up to date. */
+static noinline void mixer_end_plan(GB_apu_output_t *output)
 {
+    unsigned elapsed = output->mixer.period - output->mixer.countdown;
+    nounroll for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
+        GB_band_limited_t *band_limited = &output->band_limited[i];
+        if (!(output->mixer.busy & (1 << i))) {
+            band_limited->silence_detection = MIN(band_limited->silence_detection + elapsed, SILENCE_LENGTH);
+        }
+        band_limited->tail = band_limited->tail > elapsed? band_limited->tail - elapsed : 0;
+    }
+    output->mixer.busy = (1 << GB_N_CHANNELS) - 1;
+    output->mixer.period = output->mixer.countdown = 0;
+}
+
+/* The buffer has nonzero entries for the next `length` reads */
+static inline void band_limited_extend_tail(GB_apu_output_t *output, GB_channel_t index, unsigned length)
+{
+    if (!(output->mixer.busy & (1 << index))) {
+        mixer_end_plan(output);
+    }
+    length += output->mixer.period - output->mixer.countdown;
+    if (output->band_limited[index].tail < length) {
+        output->band_limited[index].tail = length;
+    }
+}
+
+/* Must be called before changing the left buffer. Returns true if the right one has to be changed too. */
+static inline bool band_limited_begin_update(GB_band_limited_t *band_limited, bool stereo)
+{
+    if (stereo && !band_limited->stereo) {
+        band_limited->stereo = true;
+        memcpy(band_limited->right, band_limited->left, sizeof(band_limited->right));
+        band_limited->output.right = band_limited->output.left;
+    }
+    return band_limited->stereo;
+}
+
+/* Adds step * delta to a circular buffer */
+static inline void band_limited_add(int32_t *buffer, unsigned offset, const int32_t *step, int32_t delta)
+{
+    /* Unsigned, because intermediate sums may wrap */
+    uint32_t *out = (uint32_t *)buffer + offset;
+    unsigned until_wrap = GB_BAND_LIMITED_WIDTH * 2 - offset;
+    unsigned count = MIN(until_wrap, GB_BAND_LIMITED_WIDTH);
+    unsigned remaining = GB_BAND_LIMITED_WIDTH - count;
+    while (true) {
+        nounroll for (unsigned n = count / 4; n; n--) {
+            uint32_t a = step[0] * delta, b = step[1] * delta, c = step[2] * delta, d = step[3] * delta;
+            out[0] += a;
+            out[1] += b;
+            out[2] += c;
+            out[3] += d;
+            step += 4;
+            out += 4;
+        }
+        nounroll for (count &= 3; count; count--) {
+            *out++ += *step++ * delta;
+        }
+        if (!remaining) return;
+        count = remaining;
+        remaining = 0;
+        out = (uint32_t *)buffer;
+    }
+}
+
+static void band_limited_update(GB_apu_output_t *output, GB_channel_t index, const GB_sample_t *input, unsigned phase)
+{
+    GB_band_limited_t *band_limited = &output->band_limited[index];
     if (input->packed == band_limited->input.packed) return;
     unsigned delay = phase / GB_BAND_LIMITED_PHASES;
     phase = phase & (GB_BAND_LIMITED_PHASES - 1);
     
-    struct {
-        signed left, right;
-    } delta = {
-        .left = input->left - band_limited->input.left,
-        .right = input->right - band_limited->input.right,
-    };
+    const int32_t left = (input->left - band_limited->input.left) * CH_STEP;
+    const int32_t right = (input->right - band_limited->input.right) * CH_STEP;
     band_limited->input.packed = input->packed;
+    band_limited_extend_tail(output, index, GB_BAND_LIMITED_WIDTH + delay);
     
-    for (unsigned i = 0; i < GB_BAND_LIMITED_WIDTH; i++) {
-        unsigned offset = (i + band_limited->pos + delay) & (sizeof(band_limited->buffer) / sizeof(band_limited->buffer[0]) - 1);
-        band_limited->buffer[offset].left += delta.left * band_limited_steps[phase][i];
-        band_limited->buffer[offset].right += delta.right * band_limited_steps[phase][i];
+    const int32_t *step = band_limited_steps[phase];
+    unsigned offset = (output->mixer.pos + delay) & BAND_LIMITED_MASK;
+    if (band_limited_begin_update(band_limited, left != right)) {
+        if (right) band_limited_add(band_limited->right, offset, step, right);
+        if (!left) return;
     }
+    band_limited_add(band_limited->left, offset, step, left);
 }
 
-static void band_limited_update_unfiltered(GB_band_limited_t *band_limited, const GB_sample_t *input, unsigned delay)
+static void band_limited_update_unfiltered(GB_apu_output_t *output, GB_channel_t index, const GB_sample_t *input, unsigned delay)
 {
+    GB_band_limited_t *band_limited = &output->band_limited[index];
     if (input->packed == band_limited->input.packed) return;
     
-    struct {
-        signed left, right;
-    } delta = {
-        .left = input->left - band_limited->input.left,
-        .right = input->right - band_limited->input.right,
-    };
+    const int32_t left = (input->left - band_limited->input.left) * CH_STEP;
+    const int32_t right = (input->right - band_limited->input.right) * CH_STEP;
     band_limited->input.packed = input->packed;
+    band_limited_extend_tail(output, index, (delay & BAND_LIMITED_MASK) + 1);
     
-    unsigned offset = (band_limited->pos + delay) & (sizeof(band_limited->buffer) / sizeof(band_limited->buffer[0]) - 1);
-    band_limited->buffer[offset].left += delta.left * GB_BAND_LIMITED_ONE;
-    band_limited->buffer[offset].right += delta.right * GB_BAND_LIMITED_ONE;
+    unsigned offset = (output->mixer.pos + delay) & BAND_LIMITED_MASK;
+    if (band_limited_begin_update(band_limited, left != right)) {
+        band_limited->right[offset] += right * GB_BAND_LIMITED_ONE;
+    }
+    band_limited->left[offset] += left * GB_BAND_LIMITED_ONE;
 }
 
-static void band_limited_read(GB_band_limited_t *band_limited, GB_sample_t *output, uint32_t multiplier)
+/* Moves the buffers' entries at the read position to the channel's output, which is returned. */
+static inline __attribute__((always_inline)) void band_limited_advance(GB_band_limited_t *band_limited, unsigned pos, int32_t *left, int32_t *right)
 {
-    band_limited->output.left += band_limited->buffer[band_limited->pos].left;
-    band_limited->output.right += band_limited->buffer[band_limited->pos].right;
-    
-    band_limited->buffer[band_limited->pos].left = band_limited->buffer[band_limited->pos].right = 0;
-    band_limited->pos = (band_limited->pos + 1) & (sizeof(band_limited->buffer) / sizeof(band_limited->buffer[0]) - 1);
-    
-    output->left = band_limited->output.left * multiplier / GB_BAND_LIMITED_ONE;
-    output->right = band_limited->output.right * multiplier / GB_BAND_LIMITED_ONE;
-    
-    /* This hueristic will mute the channel if it's only playing an amplitude of 1 or 2 units, usually
-       caused by rounding errors when the channel is playing a single frequency above Nyquist. */
-    
-    unsigned diff = abs(output->left - band_limited->last_output.left);
-    if (diff > 4) {
+    *right = *left = band_limited->output.left += band_limited->left[pos];
+    band_limited->left[pos] = 0;
+    if (band_limited->stereo) {
+        *right = band_limited->output.right += band_limited->right[pos];
+        band_limited->right[pos] = 0;
+    }
+}
+
+/* This hueristic will mute the channel if it's only playing an amplitude of 1 or 2 units, usually
+   caused by rounding errors when the channel is playing a single frequency above Nyquist.
+   Returns true if the last output should be used. */
+static inline __attribute__((always_inline)) bool band_limited_is_silent(GB_band_limited_t *band_limited, int32_t left, int32_t right)
+{
+    /* Same as abs(left - last_output.left) > 4 */
+    if ((unsigned)(left - band_limited->last_output.left + 4) > 8 ||
+        (unsigned)(right - band_limited->last_output.right + 4) > 8) {
         band_limited->silence_detection = 0;
-        band_limited->last_output.packed = output->packed;
-        return;
+        band_limited->last_output.left = left;
+        band_limited->last_output.right = right;
+        return false;
     }
     
-    diff = abs(output->right - band_limited->last_output.right);
-    if (diff > 4) {
-        band_limited->silence_detection = 0;
-        band_limited->last_output.packed = output->packed;
-        return;
+    if (band_limited->silence_detection == SILENCE_LENGTH) return true;
+    band_limited->silence_detection++;
+    return false;
+}
+
+static void band_limited_read(GB_band_limited_t *band_limited, unsigned pos, GB_sample_t *output, uint32_t multiplier)
+{
+    int32_t left, right;
+    band_limited_advance(band_limited, pos, &left, &right);
+    if (band_limited->tail) {
+        band_limited->tail--;
     }
-    
-    if (band_limited->silence_detection == 4000) {
+    output->left = left / CH_STEP * multiplier / GB_BAND_LIMITED_ONE;
+    output->right = right / CH_STEP * multiplier / GB_BAND_LIMITED_ONE;
+    if (band_limited_is_silent(band_limited, output->left, output->right)) {
         output->packed = band_limited->last_output.packed;
     }
-    else {
-        band_limited->silence_detection++;
+}
+
+/* Plans the next samples for render_settled: finds the idle channels, whose buffers are empty and
+   whose output is therefore constant, and how long nothing about that changes by itself.
+   band_limited_update ends the plan if an idle channel changes. */
+static noinline bool mixer_plan(GB_apu_output_t *output)
+{
+    mixer_end_plan(output);
+    unsigned busy = 0;
+    unsigned period = SILENCE_LENGTH;
+    uint32_t idle_left = 0, idle_right = 0;
+    nounroll for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
+        GB_band_limited_t *band_limited = &output->band_limited[i];
+        if (!band_limited->stereo) {
+            band_limited->output.right = band_limited->output.left;
+        }
+        else if (!band_limited->tail && band_limited->output.left == band_limited->output.right) {
+            /* Both buffers are all zeros */
+            band_limited->stereo = false;
+        }
+        bool enabled = output->mixer.dac_key & (1 << i);
+        int32_t left = enabled? band_limited->output.left >> 16 : 0;
+        int32_t right = enabled? band_limited->output.right >> 16 : 0;
+        int32_t last_left = band_limited->last_output.left;
+        int32_t last_right = band_limited->last_output.right;
+        if (band_limited->tail || abs(left - last_left) > 4 || abs(right - last_right) > 4) {
+            if (!enabled) return false; // render_settled only reads channels with a full gain
+            busy |= 1 << i;
+            period = MIN(period, MAX(band_limited->tail, 1));
+            continue;
+        }
+        if (left != last_left || right != last_right) {
+            if (band_limited->silence_detection == SILENCE_LENGTH) {
+                left = last_left;
+                right = last_right;
+            }
+            else {
+                period = MIN(period, SILENCE_LENGTH - band_limited->silence_detection);
+            }
+        }
+        idle_left += left;
+        idle_right += right;
     }
+    output->mixer.busy = busy;
+    output->mixer.idle_left = idle_left;
+    output->mixer.idle_right = idle_right;
+    output->mixer.period = output->mixer.countdown = period;
+    return true;
 }
 
 static inline uint32_t sample_fraction_multiply(GB_gameboy_t *gb, unsigned multiplier)
@@ -225,11 +351,10 @@ static void update_sample_internal(GB_gameboy_t *gb, GB_channel_t index, int8_t 
             }
             
             if (unlikely(gb->apu_output.max_cycles_per_sample == 1)) {
-                band_limited_update_unfiltered(&gb->apu_output.band_limited[index], &output, cycles_offset);
+                band_limited_update_unfiltered(&gb->apu_output, index, &output, cycles_offset);
             }
             else {
-                band_limited_update(&gb->apu_output.band_limited[index],
-                                    &output,
+                band_limited_update(&gb->apu_output, index, &output,
                                     (((gb->apu_output.sample_fraction + sample_fraction_multiply(gb, cycles_offset)) >> 8) * GB_BAND_LIMITED_PHASES) >> 20);
             }
         }
@@ -260,11 +385,10 @@ static void update_sample_internal(GB_gameboy_t *gb, GB_channel_t index, int8_t 
             output = (GB_sample_t){(0xF - value * 2) * left_volume, (0xF - value * 2) * right_volume};
         }
         if (unlikely(gb->apu_output.max_cycles_per_sample == 1)) {
-            band_limited_update_unfiltered(&gb->apu_output.band_limited[index], &output, cycles_offset);
+            band_limited_update_unfiltered(&gb->apu_output, index, &output, cycles_offset);
         }
         else {
-            band_limited_update(&gb->apu_output.band_limited[index],
-                                &output,
+            band_limited_update(&gb->apu_output, index, &output,
                                 (((gb->apu_output.sample_fraction + sample_fraction_multiply(gb, cycles_offset)) >> 8) * GB_BAND_LIMITED_PHASES) >> 20);
         }
     }
@@ -319,24 +443,37 @@ static signed interference(GB_gameboy_t *gb)
     return ret;
 }
 
-static void render(GB_gameboy_t *gb)
+/* Returns the enabled DACs' mask */
+static inline uint8_t get_enabled_dacs(GB_gameboy_t *gb)
 {
-    GB_sample_t output = {0, 0};
-    uint8_t enabled_dacs = 0;
-    /* TODO: only measured on one DMG (CPU revision unconfirmed);
-       DAC timing is assumed shared by all pre-CGB models. */
-    bool delay_dac = !GB_is_cgb(gb) && gb->apu_output.max_cycles_per_sample != 1;
+    if (unlikely(gb->model > GB_MODEL_CGB_E)) return (1 << GB_N_CHANNELS) - 1;
+    /* Adding 0xF8 carries into bit 8 if any of the 5 upper bits is set */
+    return (((gb->io_registers[GB_IO_NR12] + 0xF8) >> 8) << GB_SQUARE_1) |
+           (((gb->io_registers[GB_IO_NR22] + 0xF8) >> 8) << GB_SQUARE_2) |
+           (gb->apu.wave_channel.enable << GB_WAVE) |
+           (((gb->io_registers[GB_IO_NR42] + 0xF8) >> 8) << GB_NOISE);
+}
+
+/* Mixes a sample while DACs may be charging or discharging. Returns the mask of the DACs connected
+   to the mixer. */
+static noinline uint8_t render_unsettled(GB_gameboy_t *gb, GB_sample_t *output, uint8_t enabled_dacs, uint8_t dac_key, bool delay_dac)
+{
     if (unlikely(gb->apu_output.dac_step_rate != gb->apu_output.sample_rate || !gb->apu_output.dac_decay_step)) {
         gb->apu_output.dac_decay_step = ((double) DAC_DECAY_SPEED) / gb->apu_output.sample_rate;
         gb->apu_output.dac_attack_step = ((double) DAC_ATTACK_SPEED) / gb->apu_output.sample_rate;
         gb->apu_output.dac_step_rate = gb->apu_output.sample_rate;
     }
+    gb->apu_output.mixer.settled_regs = 0;
+    if (gb->apu_output.mixer.period) {
+        mixer_end_plan(&gb->apu_output);
+    }
 
-    unrolled for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
+    bool settled = true;
+    nounroll for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
         double multiplier = CH_STEP;
         
         if (gb->model <= GB_MODEL_CGB_E) {
-            if (!GB_apu_is_DAC_enabled(gb, i)) {
+            if (!(enabled_dacs & (1 << i))) {
                 gb->apu_output.dac_discharge[i] -= gb->apu_output.dac_decay_step;
                 if (gb->apu_output.dac_discharge[i] < 0) {
                     multiplier = 0;
@@ -344,6 +481,7 @@ static void render(GB_gameboy_t *gb)
                 }
                 else {
                     multiplier *= smooth(gb->apu_output.dac_discharge[i]);
+                    settled = false;
                 }
             }
             else {
@@ -353,11 +491,10 @@ static void render(GB_gameboy_t *gb)
                 }
                 else {
                     multiplier *= smooth(gb->apu_output.dac_discharge[i]);
+                    settled = false;
                 }
             }
         }
-        
-        enabled_dacs |= GB_apu_is_DAC_enabled(gb, i) << i;
 
         if (delay_dac) {
             /* DAC gain is applied after synthesis. Match the filter's midpoint
@@ -367,17 +504,96 @@ static void render(GB_gameboy_t *gb)
             multiplier = delayed;
         }
         GB_sample_t channel_output;
-        band_limited_read(&gb->apu_output.band_limited[i], &channel_output, multiplier);
+        band_limited_read(&gb->apu_output.band_limited[i], gb->apu_output.mixer.pos, &channel_output, multiplier);
 
-        output.left += channel_output.left;
-        output.right += channel_output.right;
+        output->left += channel_output.left;
+        output->right += channel_output.right;
     }
+    gb->apu_output.mixer.pos = (gb->apu_output.mixer.pos + 1) & BAND_LIMITED_MASK;
+    
+    if (!settled) {
+        gb->apu_output.mixer.dac_settled = 0;
+    }
+    else if (dac_key != gb->apu_output.mixer.dac_key) {
+        gb->apu_output.mixer.dac_settled = 1;
+    }
+    else if (gb->apu_output.mixer.dac_settled != DAC_DELAY_LENGTH) {
+        gb->apu_output.mixer.dac_settled++;
+    }
+    gb->apu_output.mixer.dac_key = dac_key;
+    
     if (delay_dac) {
         uint8_t delayed = gb->apu_output.dac_delay[gb->apu_output.dac_delay_pos].enabled;
         gb->apu_output.dac_delay[gb->apu_output.dac_delay_pos].enabled = enabled_dacs;
         enabled_dacs = delayed;
-        gb->apu_output.dac_delay_pos =
-            (gb->apu_output.dac_delay_pos + 1) % (GB_BAND_LIMITED_WIDTH / 2);
+        gb->apu_output.dac_delay_pos = (gb->apu_output.dac_delay_pos + 1) % DAC_DELAY_LENGTH;
+    }
+    return enabled_dacs;
+}
+
+/* Mixes a sample when every DAC is fully charged or discharged, and has been for long enough to
+   fill dac_delay with the same entry (so it needs neither reading nor writing). */
+static inline __attribute__((always_inline)) void render_settled(GB_apu_output_t *output, GB_sample_t *sample)
+{
+    uint32_t left_sum = output->mixer.idle_left;
+    uint32_t right_sum = output->mixer.idle_right;
+    unsigned busy = output->mixer.busy;
+    unsigned pos = output->mixer.pos;
+    output->mixer.countdown--;
+    output->mixer.pos = (pos + 1) & BAND_LIMITED_MASK;
+    if (busy) unrolled for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
+        if (!(busy & (1 << i))) continue;
+        GB_band_limited_t *band_limited = &output->band_limited[i];
+        int32_t left, right;
+        band_limited_advance(band_limited, pos, &left, &right);
+        left >>= 16;
+        right >>= 16;
+        if (unlikely(band_limited_is_silent(band_limited, left, right))) {
+            left = band_limited->last_output.left;
+            right = band_limited->last_output.right;
+        }
+        left_sum += left;
+        right_sum += right;
+    }
+    sample->left = left_sum;
+    sample->right = right_sum;
+}
+
+/* The rest of render's mixing. Returns the mask of the DACs connected to the mixer. */
+static noinline uint8_t render_slow(GB_gameboy_t *gb, GB_sample_t *output, uint32_t regs)
+{
+    uint8_t enabled_dacs = get_enabled_dacs(gb);
+    /* TODO: only measured on one DMG (CPU revision unconfirmed);
+       DAC timing is assumed shared by all pre-CGB models. */
+    bool delay_dac = !GB_is_cgb(gb) && gb->apu_output.max_cycles_per_sample != 1;
+    /* Everything the gain of a settled channel depends on */
+    uint8_t dac_key = enabled_dacs | (delay_dac << 4) | ((gb->model > GB_MODEL_CGB_E) << 5);
+    
+    if (dac_key == gb->apu_output.mixer.dac_key && gb->apu_output.mixer.dac_settled == DAC_DELAY_LENGTH &&
+        (gb->apu_output.mixer.countdown || mixer_plan(&gb->apu_output))) {
+        gb->apu_output.mixer.settled_regs = regs;
+        gb->apu_output.mixer.settled_model = gb->model;
+        render_settled(&gb->apu_output, output);
+        return enabled_dacs;
+    }
+    return render_unsettled(gb, output, enabled_dacs, dac_key, delay_dac);
+}
+
+static void render(GB_gameboy_t *gb)
+{
+    GB_sample_t output = {0, 0};
+    uint8_t enabled_dacs;
+    /* Almost always none of what the DACs' state depends on changed, which is much cheaper to check
+       than working out the state. Never 0. */
+    uint32_t regs = (gb->io_registers[GB_IO_NR12] << 24) | (gb->io_registers[GB_IO_NR22] << 16) |
+                    (gb->io_registers[GB_IO_NR42] << 8) | gb->apu.wave_channel.enable | 2;
+    if (likely(regs == gb->apu_output.mixer.settled_regs && gb->model == gb->apu_output.mixer.settled_model &&
+               gb->apu_output.mixer.countdown)) {
+        enabled_dacs = gb->apu_output.mixer.dac_key & ((1 << GB_N_CHANNELS) - 1);
+        render_settled(&gb->apu_output, &output);
+    }
+    else {
+        enabled_dacs = render_slow(gb, &output, regs);
     }
     gb->apu_output.cycles_since_render = 0;
     if (unlikely(gb->apu_output.sample_fraction < (1 << 28))) {
@@ -890,6 +1106,16 @@ static uint8_t read_wave_sample_bus(GB_gameboy_t *gb)
 
 static void apu_run_full(GB_gameboy_t *gb, bool force);
 
+/* 2^32 / the noise channel's divisor, rounded up. The high word of a product with a 16-bit number
+   is the exact quotient; a division takes 19 cycles on the PowerPC 750. */
+#define RECIPROCAL(divisor) (0xFFFFFFFF / (divisor) + 1)
+static const uint32_t noise_divisor_reciprocals[8] = {
+    RECIPROCAL(2),  RECIPROCAL(4),  RECIPROCAL(8),  RECIPROCAL(12),
+    RECIPROCAL(16), RECIPROCAL(20), RECIPROCAL(24), RECIPROCAL(28),
+};
+#undef RECIPROCAL
+
+
 void GB_apu_run(GB_gameboy_t *gb, bool force)
 {
     if (!force && likely(!GB_apu_may_need_run(gb))) return;
@@ -900,27 +1126,13 @@ static noinline void apu_run_full(GB_gameboy_t *gb, bool force)
 {
     GB_ff_invalidate(gb);
     uint32_t clock_rate = GB_get_clock_rate(gb);
-    bool orig_force = force;
-    
-restart:;
     uint16_t cycles = gb->apu.apu_cycles;
-
-    if (force ||
-        (cycles + gb->apu_output.cycles_since_render >= gb->apu_output.max_cycles_per_sample) ||
-        (gb->apu_output.sample_cycles >= clock_rate) ||
-        (gb->apu.square_sweep_calculate_countdown || gb->apu.channel_1_restart_hold || gb->apu.square_sweep_calculate_countdown_reload_timer) ||
-        (gb->model <= GB_MODEL_CGB_E && (gb->apu.wave_channel.bugged_read_countdown || (gb->apu.wave_channel.enable && gb->apu.wave_channel.pulsed &&
-                                         (!gb->apu.is_active[GB_WAVE] || gb->apu.noise_channel.dmg_delayed_start))))) {
-        /* An active wave channel only reads wave RAM (whose CPU accesses already force a run), so it
-           can be batched like the other channels. Only the inactive-but-pulsed path samples the
-           address bus every cycle and must not be batched.
-           The DMG delayed noise start splits a run and may render early from inside the split, so
-           keep the original per-step runs during that (6 cycle) window to stay bit-identical. */
-        force = true;
-    }
-    if (!force) {
-        return;
-    }
+    /* An active wave channel only reads wave RAM (whose CPU accesses already force a run), so it
+       can be batched like the other channels. Only the inactive-but-pulsed path samples the
+       address bus every cycle and must not be batched.
+       The DMG delayed noise start splits a run and may render early from inside the split, so
+       keep the original per-step runs during that (6 cycle) window to stay bit-identical.
+       (See GB_apu_may_need_run, which was already checked unless this run is forced.) */
     
     /* Force renders to never be more than max_cycles_per_sample apart by spliting runs. */
     while (cycles + gb->apu_output.cycles_since_render > gb->apu_output.max_cycles_per_sample) {
@@ -935,10 +1147,9 @@ restart:;
             cycles -= gb->apu.apu_cycles;
             GB_apu_run(gb, true);
             // Re-evaluate force if needed
-            if (!orig_force) {
-                force = false;
+            if (!force) {
                 gb->apu.apu_cycles = cycles;
-                goto restart;
+                if (!GB_apu_may_need_run(gb)) return;
             }
             // Check if we need another batch
             continue;
@@ -997,41 +1208,47 @@ restart:;
         gb->apu.lf_div ^= cycles & 1;
         gb->apu.noise_channel.alignment += cycles;
         
-        unsigned sweep_cycles = cycles / 2;
-        if ((cycles & 1) && !gb->apu.lf_div) {
-            sweep_cycles++;
-        }
-
-        if (gb->apu.square_sweep_calculate_countdown_reload_timer > sweep_cycles) {
-            gb->apu.square_sweep_calculate_countdown_reload_timer -= sweep_cycles;
-            sweep_cycles = 0;
+        /* Usually neither the sweep unit nor a restart is counting down */
+        if (likely(!(gb->apu.square_sweep_calculate_countdown_reload_timer | gb->apu.square_sweep_calculate_countdown | gb->apu.channel_1_restart_hold))) {
+            gb->apu.square_sweep_instant_calculation_done = false;
         }
         else {
-            if (gb->apu.square_sweep_calculate_countdown_reload_timer && !gb->apu.square_sweep_calculate_countdown && gb->apu.square_sweep_instant_calculation_done) {
-                sweep_calculation_done(gb, cycles);
+            unsigned sweep_cycles = cycles / 2;
+            if ((cycles & 1) && !gb->apu.lf_div) {
+                sweep_cycles++;
             }
-            gb->apu.square_sweep_instant_calculation_done = false;
-            sweep_cycles -= gb->apu.square_sweep_calculate_countdown_reload_timer;
-            gb->apu.square_sweep_calculate_countdown_reload_timer = 0;
-        }
-        
-        if (gb->apu.square_sweep_calculate_countdown &&
-            (((gb->io_registers[GB_IO_NR10] & 7) || gb->apu.unshifted_sweep))) { // Calculation is paused if the lower bits are 0
-            if (gb->apu.square_sweep_calculate_countdown > sweep_cycles) {
-                gb->apu.square_sweep_calculate_countdown -= sweep_cycles;
+
+            if (gb->apu.square_sweep_calculate_countdown_reload_timer > sweep_cycles) {
+                gb->apu.square_sweep_calculate_countdown_reload_timer -= sweep_cycles;
+                sweep_cycles = 0;
             }
             else {
-                gb->apu.square_sweep_calculate_countdown = 0;
-                sweep_calculation_done(gb, cycles);
+                if (gb->apu.square_sweep_calculate_countdown_reload_timer && !gb->apu.square_sweep_calculate_countdown && gb->apu.square_sweep_instant_calculation_done) {
+                    sweep_calculation_done(gb, cycles);
+                }
+                gb->apu.square_sweep_instant_calculation_done = false;
+                sweep_cycles -= gb->apu.square_sweep_calculate_countdown_reload_timer;
+                gb->apu.square_sweep_calculate_countdown_reload_timer = 0;
             }
-        }
         
-        if (gb->apu.channel_1_restart_hold) {
-            if (gb->apu.channel_1_restart_hold > cycles) {
-                gb->apu.channel_1_restart_hold -= cycles;
+            if (gb->apu.square_sweep_calculate_countdown &&
+                (((gb->io_registers[GB_IO_NR10] & 7) || gb->apu.unshifted_sweep))) { // Calculation is paused if the lower bits are 0
+                if (gb->apu.square_sweep_calculate_countdown > sweep_cycles) {
+                    gb->apu.square_sweep_calculate_countdown -= sweep_cycles;
+                }
+                else {
+                    gb->apu.square_sweep_calculate_countdown = 0;
+                    sweep_calculation_done(gb, cycles);
+                }
             }
-            else {
-                gb->apu.channel_1_restart_hold = 0;
+        
+            if (gb->apu.channel_1_restart_hold) {
+                if (gb->apu.channel_1_restart_hold > cycles) {
+                    gb->apu.channel_1_restart_hold -= cycles;
+                }
+                else {
+                    gb->apu.channel_1_restart_hold = 0;
+                }
             }
         }
 
@@ -1121,62 +1338,54 @@ restart:;
         
         // TODO: verify these conditions one a DMG somehow
         if (gb->apu.noise_counter_active || gb->apu.noise_background_counter_active) {
-            uint16_t cycles_left = cycles;
-            unsigned divisor = (gb->io_registers[GB_IO_NR43] & 0x07) << 2;
+            unsigned cycles_left = cycles;
+            uint8_t nr43 = gb->io_registers[GB_IO_NR43];
+            unsigned divisor = (nr43 & 0x07) << 2;
             if (!divisor) divisor = 2;
-            if (gb->apu.noise_channel.counter_countdown == 0) {
-                gb->apu.noise_channel.counter_countdown = divisor;
+            unsigned countdown = gb->apu.noise_channel.counter_countdown;
+            if (countdown == 0) {
+                countdown = divisor;
             }
-            // This while doesn't get an unlikely because the noise channel steps frequently enough
-            while (cycles_left >= gb->apu.noise_channel.counter_countdown) {
-                /* Speed patch: apply all counter steps that cannot toggle the selected counter bit
-                   (all of them while the channel is inactive) in one go. Those steps only advance
-                   the counter, exactly like the body below does for them. */
-                {
-                    uint16_t mask = 1 << (gb->io_registers[GB_IO_NR43] >> 4);
-                    unsigned avail = 1 + (cycles_left - gb->apu.noise_channel.counter_countdown) / divisor;
-                    unsigned bulk = avail;
-                    if (gb->apu.is_active[GB_NOISE] && mask < 0x4000) {
-                        unsigned to_edge = mask - (gb->apu.noise_channel.counter & (mask - 1)); // This step toggles the bit
-                        if (to_edge - 1 < bulk) bulk = to_edge - 1;
-                    }
-                    if (bulk) {
-                        cycles_left -= gb->apu.noise_channel.counter_countdown + (bulk - 1) * divisor;
-                        gb->apu.noise_channel.counter_countdown = divisor;
-                        gb->apu.noise_channel.counter = (gb->apu.noise_channel.counter + bulk) & 0x3FFF;
-                        gb->apu.noise_channel.did_step_counter = true;
-                        continue;
+            if (cycles_left >= countdown) {
+                /* Speed patch: apply the counter steps in bulk, up to the next one that toggles the
+                   selected counter bit. The others only advance the counter, which is all of them
+                   while the channel is inactive. */
+                cycles_left -= countdown;
+                unsigned steps = ((uint64_t)cycles_left * noise_divisor_reciprocals[nr43 & 7]) >> 32; // cycles_left / divisor
+                cycles_left -= steps * divisor;
+                steps++;
+                countdown = divisor;
+                
+                unsigned counter = gb->apu.noise_channel.counter;
+                unsigned mask = 1 << (nr43 >> 4);
+                if (gb->apu.is_active[GB_NOISE] && mask < 0x4000) {
+                    while (true) {
+                        unsigned to_edge = mask - (counter & (mask - 1)); // This step toggles the bit
+                        if (steps < to_edge) break;
+                        steps -= to_edge;
+                        counter += to_edge;
+                        unsigned cycles_after_edge = cycles_left + steps * divisor;
+                        if (counter & mask) {
+                            /* Step LFSR */
+                            if (cycles_after_edge == 0 && gb->apu.samples[GB_NOISE] == 0 && !gb->cgb_double_speed) {
+                                gb->apu.pcm_mask[1] &= 0x0F;
+                            }
+                            clock_lfsr(gb, cycles - cycles_after_edge);
+                        }
+                        else if (!GB_is_cgb(gb)) {
+                            /* DMG's JOTO feedback latch clocks on the falling edge; the
+                               shift stages clock on the rising edge. Reset clears both, so
+                               a rising edge before the first falling edge shifts in zero. */
+                            gb->apu.noise_feedback_latch = lfsr_feedback(gb);
+                        }
                     }
                 }
-                cycles_left -= gb->apu.noise_channel.counter_countdown;
-                gb->apu.noise_channel.counter_countdown = divisor;
-                uint16_t mask = 1 << (gb->io_registers[GB_IO_NR43] >> 4);
-                bool old_bit = gb->apu.noise_channel.counter & mask;
-                gb->apu.noise_channel.counter++;
-                gb->apu.noise_channel.counter &= 0x3FFF;
+                gb->apu.noise_channel.counter = (counter + steps) & 0x3FFF;
                 gb->apu.noise_channel.did_step_counter = true;
-                bool new_bit = gb->apu.noise_channel.counter & mask;
-
-                /* DMG's JOTO feedback latch clocks on the falling edge; the
-                   shift stages clock on the rising edge. Reset clears both, so
-                   a rising edge before the first falling edge shifts in zero. */
-                if (!GB_is_cgb(gb) && old_bit && !new_bit && gb->apu.is_active[GB_NOISE]) {
-                    gb->apu.noise_feedback_latch = lfsr_feedback(gb);
-                }
-
-                /* Step LFSR */
-                if (new_bit && !old_bit && gb->apu.is_active[GB_NOISE]) {
-                    if (cycles_left == 0 && gb->apu.samples[GB_NOISE] == 0 && !gb->cgb_double_speed) {
-                        gb->apu.pcm_mask[1] &= 0x0F;
-                    }
-                    clock_lfsr(gb, cycles - cycles_left);
-                }
             }
+            gb->apu.noise_channel.counter_countdown = countdown - cycles_left;
             if (cycles_left) {
-                if (likely(gb->apu.noise_counter_active || gb->apu.noise_background_counter_active)) {
-                    gb->apu.noise_channel.counter_countdown -= cycles_left;
-                    gb->apu.noise_channel.countdown_reloaded = false;
-                }
+                gb->apu.noise_channel.countdown_reloaded = false;
             }
             else {
                 gb->apu.noise_channel.countdown_reloaded = true;
@@ -2329,6 +2538,8 @@ void GB_apu_write(GB_gameboy_t *gb, uint8_t reg, uint8_t value)
                 gb->apu_output.dac_discharge[i] = 1;
             }
         }
+        gb->apu_output.mixer.dac_settled = 0;
+        gb->apu_output.mixer.settled_regs = 0;
     }
 }
 
@@ -2339,6 +2550,7 @@ void GB_set_sample_rate(GB_gameboy_t *gb, unsigned sample_rate)
         GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
     }
     gb->apu_output.sample_rate = sample_rate;
+    gb->apu_output.mixer.settled_regs = 0; // max_cycles_per_sample may change
     if (sample_rate) {
         gb->apu_output.highpass_rate = pow(0.999958, GB_get_clock_rate(gb) / (double)sample_rate);
         gb->apu_output.max_cycles_per_sample = ceil(GB_get_clock_rate(gb) / 2.0 / sample_rate);
@@ -2361,6 +2573,7 @@ void GB_set_sample_rate_by_clocks(GB_gameboy_t *gb, double cycles_per_sample)
         return;
     }
     gb->apu_output.sample_rate = GB_get_clock_rate(gb) / cycles_per_sample * 2;
+    gb->apu_output.mixer.settled_regs = 0; // max_cycles_per_sample may change
     gb->apu_output.highpass_rate = pow(0.999958, cycles_per_sample);
     gb->apu_output.max_cycles_per_sample = ceil(cycles_per_sample / 4);
     
