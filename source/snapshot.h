@@ -71,6 +71,7 @@ bool SnapshotRestore(GB_gameboy_t *gb, const void *const saved[SNAP_PARTS]);
  * dmg_palette (constant tables), screen (the frontend's pixel buffer) and
  * the cheat lists (only read while running) are shared with the original.
  * Callbacks are left as they are: the caller decides what the copy may do.
+ * With no accessory connected, the printer's and Workboy's data isn't copied.
  */
 typedef struct {
 	GB_gameboy_t gb;
@@ -87,6 +88,10 @@ typedef struct {
 /* Refreshes c from src. False if out of memory. */
 bool SnapshotCopy(snapshot_copy_t *c, const GB_gameboy_t *src);
 void SnapshotCopyFree(snapshot_copy_t *c);
+
+/* memcpy for tens of kilobytes, twice as fast on the GameCube. Cached
+ * memory only (it uses dcbz), which malloc's and static memory are. */
+void SnapshotCopyBytes(void *restrict dst, const void *restrict src, size_t size);
 
 /* Changes whenever the frontend changes the real Game Boy from outside
  * (see SnapshotChanged): copies of its cartridge RAM may be stale. */

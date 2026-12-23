@@ -1,6 +1,6 @@
 # Developing SameBoy GC
 
-Requires devkitPPC, libogc2, ppc-libsodium, devkitARM (for the GBA controller program in Open GameBoy Player's `frontend/gba/`) and RGBDS (for SameBoy's boot ROMs).
+Requires devkitPPC, libogc2, libansnd (`libogc2-libansnd`), ppc-libsodium, devkitARM (for the GBA controller program in Open GameBoy Player's `frontend/gba/`) and RGBDS (for SameBoy's boot ROMs).
 
 ```sh
 git submodule update --init   # SameBoy and Open GameBoy Player

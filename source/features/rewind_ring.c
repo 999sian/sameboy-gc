@@ -321,13 +321,13 @@ static void diff_words(word_t *restrict img, const word_t *restrict live, uint32
 {
 	uint32_t i = 0;
 	for (;;) {
-		/* Most of the state stays the same: skip it 8 words at a time. */
-		while (i + 8 <= words &&
-		       !((img[i] ^ live[i]) | (img[i + 1] ^ live[i + 1]) |
-		         (img[i + 2] ^ live[i + 2]) | (img[i + 3] ^ live[i + 3]) |
-		         (img[i + 4] ^ live[i + 4]) | (img[i + 5] ^ live[i + 5]) |
-		         (img[i + 6] ^ live[i + 6]) | (img[i + 7] ^ live[i + 7])))
-			i += 8;
+		/* Most of the state stays the same: skip it 8 words at a time.
+		 * (Pointers and a block count: indices cost a quarter more.) */
+		const word_t *a = img + i, *b = live + i;
+		for (uint32_t blocks = (words - i) / 8; blocks; blocks--, a += 8, b += 8, i += 8)
+			if ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+			    (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7]))
+				break;
 		while (i < words && img[i] == live[i])
 			i++;
 		if (i >= words)
@@ -359,6 +359,23 @@ static void diff_part(unsigned p, const void *live, size_t size)
 	diff_bytes(p, live, 0, size);
 }
 
+/* Whether the SGB's two screens are equal. Neither starts on a whole word,
+ * so newlib's memcmp would go a byte at a time; the Gekko (and x86) can
+ * read words from anywhere. */
+static bool same_screens(const GB_sgb_t *sgb)
+{
+	typedef uint32_t __attribute__((may_alias, aligned(1))) loose_t;
+	const loose_t *a = (const loose_t *)sgb->effective_screen_buffer;
+	const loose_t *b = (const loose_t *)sgb->screen_buffer;
+	_Static_assert(sizeof sgb->screen_buffer % 32 == 0, "whole blocks");
+	_Static_assert(sizeof sgb->screen_buffer == sizeof sgb->effective_screen_buffer, "same size");
+	for (unsigned n = sizeof sgb->screen_buffer / 32; n; n--, a += 8, b += 8)
+		if ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) |
+		    (a[4] ^ b[4]) | (a[5] ^ b[5]) | (a[6] ^ b[6]) | (a[7] ^ b[7]))
+			return false;
+	return true;
+}
+
 /* The SGB's data, but its effective_screen_buffer only while it isn't the
  * same as screen_buffer. */
 static void diff_sgb(const GB_sgb_t *sgb)
@@ -366,7 +383,7 @@ static void diff_sgb(const GB_sgb_t *sgb)
 	size_t eff = offsetof(GB_sgb_t, effective_screen_buffer);
 	size_t eff_end = eff + sizeof sgb->effective_screen_buffer;
 	size_t from = (eff + 3) & ~(size_t)3, to = eff_end & ~(size_t)3; /* whole words inside it */
-	word_t same = !memcmp(sgb->effective_screen_buffer, sgb->screen_buffer, sizeof sgb->screen_buffer);
+	word_t same = same_screens(sgb);
 	diff_bytes(SNAP_SGB, sgb, 0, from);
 	if (!same)
 		diff_bytes(SNAP_SGB, sgb, from, to);
@@ -423,9 +440,7 @@ static void take_image(const snapshot_part_t parts[SNAP_PARTS])
 		if (parts[p].size)
 			memcpy(image + base[p], parts[p].data, parts[p].size);
 	if (parts[SNAP_SGB].size) {
-		const GB_sgb_t *sgb = parts[SNAP_SGB].data;
-		image[base[SGB_SAME]] = !memcmp(sgb->effective_screen_buffer, sgb->screen_buffer,
-		                                sizeof sgb->screen_buffer);
+		image[base[SGB_SAME]] = same_screens(parts[SNAP_SGB].data);
 	}
 	mbc_synced = true;
 	generation = SnapshotGeneration();

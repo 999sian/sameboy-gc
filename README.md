@@ -50,7 +50,7 @@ You can change the buttons in the settings.
 
 ## Build
 
-You need devkitPPC, libogc2, ppc-libsodium, devkitARM and RGBDS.
+You need devkitPPC, libogc2, libansnd (`libogc2-libansnd`), ppc-libsodium, devkitARM and RGBDS.
 
 ```sh
 git clone --recurse-submodules https://github.com/999sian/sameboy-gc.git

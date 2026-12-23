@@ -23,6 +23,7 @@
 #include "romfile.h"
 #include "features/features.h"
 #include "gb_audio.h"
+#include "gcaudio.h"
 #include "gb_input.h"
 #include "gba.h"
 #include "gbp_mode.h"
@@ -113,7 +114,7 @@ static void vi_debug_draw(unsigned frame)
 	UIDrawText(8, y, UI_RGBA(255, 255, 255, 255), line, 0);
 	y += h;
 	snprintf(line, sizeof line, "nominal %.4f Hz, AI %.1f Hz, %u ret/draw", VideoRefreshRate(),
-		aiclock.hz, VideoRetracesPerDraw());
+		GCAudioOutputRate(), VideoRetracesPerDraw());
 	UIDrawText(8, y, UI_RGBA(255, 255, 255, 255), line, 0);
 	y += h;
 	snprintf(line, sizeof line, "PAD err/btn %d %04x %d %04x %d %04x %d %04x SIPOLL %08x",
@@ -330,7 +331,8 @@ int main(int argc, char **argv)
 				OSDSetInfo(info);
 			} else if (settings.osd == OSD_FPS) {
 				char info[24];
-				snprintf(info, sizeof info, "Audio gaps %u", GBAudioUnderruns());
+				snprintf(info, sizeof info, "Gaps %u %.0fms DSP%u%%", GBAudioUnderruns(),
+				         GCAudioBuffered() * 1000. / GCAudioOutputRate(), GCAudioDSPLoad());
 				OSDSetInfo(info);
 			} else
 				OSDSetInfo(NULL);
@@ -353,7 +355,7 @@ int main(int argc, char **argv)
 #endif
 
 		if (frame % 300 == 0)
-			dbg("frame %u, VI %.4f Hz, AI %.1f Hz, core %u Hz, gaps %u\n", frame, viclock.hz, aiclock.hz, GBAudioCoreRate(), GBAudioUnderruns());
+			dbg("frame %u, VI %.4f Hz, AI %.1f Hz, core %u Hz, gaps %u\n", frame, viclock.hz, GCAudioOutputRate(), GBAudioCoreRate(), GBAudioUnderruns());
 
 	}
 

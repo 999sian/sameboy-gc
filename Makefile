@@ -53,7 +53,7 @@ CFLAGS    = -g $(OPT) -std=gnu11 -D_GNU_SOURCE -Wall -Wno-multichar -Wno-missing
             -Wno-unused-result -Wno-format-truncation -Wno-maybe-uninitialized \
             $(MACHDEP) $(INCLUDE) $(SAMEBOY_DEFS) $(EXTRA_CFLAGS)
 LDFLAGS   = -g $(OPT) $(MACHDEP) -Wl,-Map,$(notdir $@).map
-LIBS     := -lgbp -lgcfrontend -lfat -ldvm -lz -lasnd -lbba -lsodium -logc -lm
+LIBS     := -lgbp -lgcfrontend -lfat -ldvm -lz -lansnd -lbba -lsodium -logc -lm
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 #---------------------------------------------------------------------------------
@@ -68,7 +68,7 @@ export OFILES_SOURCES := $(foreach dir,$(SOURCES),$(patsubst %.c,%.o,$(notdir $(
 export OFILES   := $(OFILES_BIN) $(OFILES_SOURCES)
 export HFILES   := $(BOOTROM_NAMES:=_bin.h) $(if $(strip $(ROM)),rom_bin.h) $(if $(strip $(TESTDISK)),testdisk_bin.h) build_options.h
 export INCLUDE  := -I$(LIBGBP)/include -I$(CURDIR)/source -I$(CURDIR)/source/ui \
-                   $(foreach dir,video input ui settings gba,-I$(GCF)/$(dir)) -I$(CURDIR)/$(BUILD) -I$(SAMEBOY) -I$(LIBOGC_INC) \
+                   $(foreach dir,video input ui settings audio gba,-I$(GCF)/$(dir)) -I$(CURDIR)/$(BUILD) -I$(SAMEBOY) -I$(LIBOGC_INC) \
                    $(foreach dir,$(PORTLIBS),-I$(dir)/include)
 export LIBPATHS := -L$(CURDIR)/$(BUILD)/libgbp -L$(CURDIR)/$(BUILD)/gcfrontend -L$(LIBOGC_LIB) $(foreach dir,$(PORTLIBS),-L$(dir)/lib)
 export OPT EXTRA_CFLAGS

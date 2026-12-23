@@ -41,7 +41,7 @@ gb_players_test: gb_players_test.c ../source/gb_players.c ../source/gb_players.h
 	$(CC) $(CFLAGS) -o $@ gb_players_test.c ../source/gb_players.c
 
 # Rebuilt when the flags here change (the struct layout depends on them).
-core/%.o: $(SAMEBOY)/Core/%.c Makefile
+core/%.o: $(SAMEBOY)/Core/%.c $(wildcard $(SAMEBOY)/Core/*.h) Makefile
 	@mkdir -p core
 	$(CC) -O2 -std=gnu11 -w $(CORE_DEFS) -I$(SAMEBOY) -c -o $@ $<
 

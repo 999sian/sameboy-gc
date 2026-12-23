@@ -19,6 +19,7 @@
 #include "feat_internal.h"
 #include "emu.h"
 #include "settings.h"
+#include "snapshot.h"
 #include "storage.h"
 
 /* ---- DMG palettes ---------------------------------------------------- */
@@ -161,16 +162,42 @@ void FeatVideoBeforeFrame(GB_gameboy_t *gb)
 			return;
 	}
 	unsigned w = GB_get_screen_width(gb), h = GB_get_screen_height(gb);
-	memcpy(prev_frame, GB_get_pixels_output(gb), w * h * sizeof *prev_frame);
+	SnapshotCopyBytes(prev_frame, GB_get_pixels_output(gb), w * h * sizeof *prev_frame);
 	prev_valid = true;
 }
 
-static inline uint16_t blend(const uint8_t (*lut)[32], uint32_t cur, uint32_t prev)
+static inline uint16_t blend(const uint8_t *lut, uint32_t cur, uint32_t prev)
 {
+	/* Most of a picture stays the same, and a colour mixed with itself is
+	 * that colour. */
+	if (cur == prev)
+		return 0x8000 | cur;
+	/* mix_lut[r][cur's channel][prev's channel], as one index. */
+#ifdef __PPC__
+	/* GCC doesn't find the rlwimis: 17 instructions for these 12. */
+	uint32_t i, high, mid, out;
+	__asm__ (
+		"rlwinm %[i],%[cur],27,22,26\n\t"
+		"rlwimi %[i],%[prev],22,27,31\n\t"
+		"lbzx %[high],%[lut],%[i]\n\t"
+		"rlwinm %[i],%[cur],0,22,26\n\t"
+		"rlwimi %[i],%[prev],27,27,31\n\t"
+		"lbzx %[mid],%[lut],%[i]\n\t"
+		"rlwinm %[i],%[cur],5,22,26\n\t"
+		"rlwimi %[i],%[prev],0,27,31\n\t"
+		"lbzx %[out],%[lut],%[i]\n\t"
+		"rlwimi %[out],%[mid],5,22,26\n\t"
+		"rlwimi %[out],%[high],10,17,21\n\t"
+		"ori %[out],%[out],0x8000"
+		: [i] "=&r" (i), [high] "=&r" (high), [mid] "=&r" (mid), [out] "=&r" (out)
+		: [cur] "r" (cur), [prev] "r" (prev), [lut] "b" (lut), "m" (*(const uint8_t (*)[32 * 32])lut));
+	return out;
+#else
 	return 0x8000 |
-		lut[(cur >> 10) & 31][(prev >> 10) & 31] << 10 |
-		lut[(cur >> 5) & 31][(prev >> 5) & 31] << 5 |
-		lut[cur & 31][prev & 31];
+		lut[(cur >> 5 & 0x3E0) | (prev >> 10 & 31)] << 10 |
+		lut[(cur & 0x3E0) | (prev >> 5 & 31)] << 5 |
+		lut[(cur << 5 & 0x3E0) | (prev & 31)];
+#endif
 }
 
 bool FeaturesConvertFrame(GB_gameboy_t *gb, void *texture, const uint32_t *pixels,
@@ -192,7 +219,7 @@ bool FeaturesConvertFrame(GB_gameboy_t *gb, void *texture, const uint32_t *pixel
 			for (unsigned y = 0; y < 4; y++) {
 				unsigned row = ty + y;
 				int r = !accurate ? R_HALF : ((row & 1) ^ odd) ? R_TWO_THIRDS : R_THIRD;
-				const uint8_t (*lut)[32] = mix_lut[r];
+				const uint8_t *lut = mix_lut[r][0];
 				const uint32_t *c = pixels + row * width + tx;
 				const uint32_t *p = prev_frame + row * width + tx;
 				*out++ = blend(lut, c[0], p[0]);

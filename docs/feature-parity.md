@@ -47,7 +47,7 @@ Status: ✅ done · 🔄 in progress · 📋 planned · ⛔ not possible on Game
 | Feature | Status | Notes |
 |---|---|---|
 | Custom VI timings (59.73 Hz), HD, 960i, 54 MHz clock, double width, quasi-interlace | ✅ | |
-| Filters (scale2x, eagle, etc.) and dithering | ✅ | emgba |
+| Filters (scale2x, eagle, etc.) and dithering | ✅ | emgba, plus our own Scale3x filter and Sharp bilinear scaler |
 | Frame interpolation (time-weighted blending) | ✅ | `interpolation` = off/auto/on. GBI's algorithm (notes 07 §2) over emulated frames, blended on the GPU with emgba's `gx_prescale.c`; the game keeps 59.73 Hz at any display rate |
 | Colour profiles (Gambatte and GBA matrices) | ✅ | `colour_profile`, `profile_intent`: all of emgba's/GBI's profiles. A profile replaces SameBoy's colour correction (switched off while one is chosen) |
 | Strobe (black frame insertion) | ✅ | `strobe`; offered only at ≥ 2× the Game Boy rate (54 MHz 119 Hz modes). Needs real hardware to judge |
@@ -56,7 +56,7 @@ Status: ✅ done · 🔄 in progress · 📋 planned · ⛔ not possible on Game
 | Profiles: Standard / Speedrun / High-Fidelity, display presets, Custom | ✅ | `profile`, `display` (libgcfrontend `presets.c`). Choosing one sets a bundle of ordinary settings; changing any of them shows *Custom*. 13 display presets (GCVideo, CRT/VGA, component HDTV, OSSC, OSSC + Carby, XRGB-mini, RetroTINK 4K/5X, RetroGEM SDR/HDR, Vision), each citing its notes |
 | GBI SR: input viewer, frame counter | ✅ | `input_viewer` (off, or five positions) is drawn into the picture from the keys the game saw; `frame_counter` shows frames and m:ss.cc since load or reset |
 | GBI SR: SOCD cancelling | ✅ | `socd` = neutral: Left+Right and Up+Down from different sources cancel; one D-pad reporting both passes through (the "relaxed" rule) |
-| GBI SR: 48 ms audio buffer | ✅ | `audio_buffer` = low: 12 ms buffers, at most about 48 ms queued |
+| GBI SR: 48 ms audio buffer | ✅ | `audio_buffer` = low: 32 ms held ready, plus up to 16 ms in the DSP's queue |
 | GBI SR: poll rate, delay-video, vfilter/gamma, blend, delay-reset | ✅ | `poll` (vsync, 100–1000 Hz, auto 2x at 120 Hz), `video_buffers` (0 races the beam, 1 default, 2 queues), `vfilter` (pass, 2:1, deflicker, scanlines, hybrid: a two-pass copy per line parity, which Dolphin can't emulate and so falls back to one pass there), `blend` (one-pole 75/50/25 %), `reset_hold` (63/73 frames held off) |
 | GBI HF: colour spaces, chroma siting, CPU writer | ✅ | `colourspace` ycc601/ycc709 on the GX path (709 by pre-compensating the picture); rgb709, ycc2020, rgb2020, hlg601, hlg2020 and `chroma_location` through `colour_output` = cpu, a 32768-entry table and integer line replication into the XFB. Off by default; it skips the GX filters and costs emulation time (see README) |
 | GBI `.cli` importer | ✅ | Settings → Import GBI .cli file: maps `--format`, `--scan-mode`, `--colorspace`, `--output-matrix`, `--chroma-location`, `--delay-video`, `--delay-reset`, `--poll`, `--vfilter`, `--gamma`, `--blend`, `--osd-input`, `--profile`, `--scaler`, `--filter`, `--dither`, ... and lists what was ignored |
@@ -100,7 +100,7 @@ A picture feature added there reaches both.
 | In-game menu | ✅ L+R | ✅ X or L+R | The game keeps running |
 | Settings saved | game settings | ✅ `open-gameboy-player/settings.ini` | SameBoy GC's crop setting isn't saved yet |
 | GBA multiboot / "GBP utilities" (upload a GBA program, dumper RPC) | 📋 | 📋 | The link tunnel is in libgbp (`gbp_link_send`, `on_link`); the multiboot protocol isn't yet |
-| Rumble (GBP enhancement handshake) | 📋 | 📋 | |
+| Rumble (GBP enhancement handshake) | 📋 | ✅ | Tested with a simulated Game Boy Player, not yet on real hardware |
 | TAS movies, screenshots, overlays | 📋 OSD only | 📋 | The OSD (fps, messages) shows in Game Boy Player mode too; movies are for emulated games |
 
 ## GameCube hardware and boot
@@ -122,11 +122,11 @@ These items are ranked.
 |---|---|---|
 | Live menu with Standard / Speedrun / High-Fidelity presets in one DOL | ✅ | GBI's top complaint for 11 years. Both programs; see above |
 | One app for real carts and ROM files | ✅ | Game Boy Player mode via libgbp. Untested on hardware |
-| Video clock locked to the GBP's frame timing (no tearing or drift) | 📋 | Mainly Open GameBoy Player |
+| Video clock locked to the GBP's frame timing (no tearing or drift) | 🔄 | In Open GameBoy Player as *Lock to Game Boy Player*, off by default; not yet tried on real hardware |
 | Wii build | 📋 | GBI can't run on a Wii |
 | Save states, rewind, fast-forward and run-ahead for ROM files | ✅ |  |
 | State thumbnails ("Memories") | 📋 | |
-| Per-game profiles (ROM checksum or cart header) | 📋 | |
+| Per-game profiles (ROM checksum or cart header) | 📋 | Open GameBoy Player has per-game settings, with the game picked by hand |
 | Versioned releases, stable defaults, GBI `.cli` importer | 🔄 | The importer is done |
 | Colour science: per-model "original display", colour-blind filters, `.cube` LUTs, linear-light scaling | 📋 | |
 | Full remapping, per-button turbo, first-run display wizard | 📋 | Remapping is done |

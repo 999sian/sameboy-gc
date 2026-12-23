@@ -112,8 +112,8 @@ Battery saves, save states, settings and the library are written to a temporary 
 | Double width | Auto, Off, On | next launch |
 | Aspect ratio | Auto, 4:3, 16:9 | next launch |
 | Screen size | Default, Normal, Full, Stretch | at once |
-| Filter | None, Blend, Deflicker, Accumulate, Scale2xEx, Scale2x+, Scale2x, Eagle2x, Scan2x | at once |
-| Scaler | Nearest, Bilinear, Area, Box | at once |
+| Filter | None, Blend, Deflicker, Accumulate, Scale2xEx, Scale2x+, Scale2x, Eagle2x, Scan2x, Scale3x (Scale2x with a Super Game Boy border) | at once |
+| Scaler | Nearest, Bilinear, Area, Box, Sharp bilinear (whole-pixel enlargement up to 3x, then a thin blended edge) | at once |
 | Dither | None, Threshold, Bayer, Cluster | at once |
 | Frame interpolation | Off, Auto (not at 59.73 Hz), On | at once |
 | Blend (LCD trail) | Off, 0.75 (light), 0.5, 0.25 (heavy) | at once |
@@ -156,7 +156,7 @@ Battery saves, save states, settings and the library are written to a temporary 
 | Turbo rate | 30, 15, 10, 7.5 Hz | at once |
 | High-pass filter | Off, Accurate, Preserve waveform | at once |
 | Interference | 0–100% | at once |
-| Sound buffer | Normal, Low (at most 48 ms) | at once |
+| Sound buffer | Normal (40 ms held ready), Low (32 ms) | at once |
 
 The Custom DMG palette is the `custom_palette` line in `settings.ini`: four or five colours as
 `RRGGBB` (darkest to lightest, the fifth for the screen when it's off), or the name of a `.sbp`

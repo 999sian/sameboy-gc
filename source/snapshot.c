@@ -28,6 +28,10 @@ static bool no_accessory(const GB_gameboy_t *gb)
 
 #define FIELD_START(f) offsetof(GB_gameboy_t, f)
 #define FIELD_END(f)   (offsetof(GB_gameboy_t, f) + sizeof(((GB_gameboy_t *)0)->f))
+/* The union of the printer and the Workboy. */
+#define ACCESSORY_START FIELD_START(printer)
+#define ACCESSORY_END   (FIELD_END(printer) > FIELD_END(workboy) ? FIELD_END(printer) : FIELD_END(workboy))
+_Static_assert(FIELD_START(printer) == FIELD_START(workboy), "printer and workboy share a union");
 
 unsigned SnapshotStructRanges(const GB_gameboy_t *gb, size_t start[SNAP_STRUCT_RANGES],
                               size_t end[SNAP_STRUCT_RANGES])
@@ -36,10 +40,8 @@ unsigned SnapshotStructRanges(const GB_gameboy_t *gb, size_t start[SNAP_STRUCT_R
 	size_t skip[4][2];
 	unsigned skips = 0;
 	if (no_accessory(gb)) {
-		/* The union of the two. */
-		skip[skips][0] = FIELD_START(printer);
-		skip[skips++][1] = FIELD_START(printer) +
-		                   (sizeof gb->printer > sizeof gb->workboy ? sizeof gb->printer : sizeof gb->workboy);
+		skip[skips][0] = ACCESSORY_START;
+		skip[skips++][1] = ACCESSORY_END;
 	}
 	skip[skips][0] = FIELD_START(borrowed_border);
 	skip[skips++][1] = FIELD_END(borrowed_border);
@@ -173,6 +175,36 @@ bool SnapshotRestore(GB_gameboy_t *gb, const void *const saved[SNAP_PARTS])
 	return mbc_changed;
 }
 
+void SnapshotCopyBytes(void *restrict dst, const void *restrict src, size_t size)
+{
+#ifdef __PPC__
+	/* newlib's memcpy moves a word at a time. The FPU moves two, and dcbz
+	 * makes each 32-byte cache line of dst without reading its old contents
+	 * from memory first. That needs whole lines of cached memory, so the
+	 * ends go through memcpy. */
+	typedef struct { double d[4]; } __attribute__((may_alias)) line_t;
+	if (size >= 128 && !(((uintptr_t)dst ^ (uintptr_t)src) & 7)) {
+		size_t head = -(uintptr_t)dst & 31;
+		memcpy(dst, src, head);
+		line_t *to = (line_t *)((uint8_t *)dst + head);
+		const line_t *from = (const line_t *)((const uint8_t *)src + head);
+		size -= head;
+		for (size_t n = size / sizeof *to; n; n--, to++, from++) {
+			double d0 = from->d[0], d1 = from->d[1], d2 = from->d[2], d3 = from->d[3];
+			__asm__ volatile ("dcbz 0,%1" : "=m" (*to) : "r" (to));
+			to->d[0] = d0;
+			to->d[1] = d1;
+			to->d[2] = d2;
+			to->d[3] = d3;
+		}
+		dst = to;
+		src = from;
+		size %= sizeof *to;
+	}
+#endif
+	memcpy(dst, src, size);
+}
+
 static unsigned generation;
 
 static bool reserve(uint8_t **buf, size_t *cap, size_t need)
@@ -198,15 +230,22 @@ bool SnapshotCopy(snapshot_copy_t *c, const GB_gameboy_t *src)
 		c->generation = generation;
 	}
 
-	memcpy(&c->gb, src, sizeof c->gb);
+	if (no_accessory(src)) {
+		/* All but the unused 32 KiB. */
+		SnapshotCopyBytes(&c->gb, src, ACCESSORY_START);
+		SnapshotCopyBytes((uint8_t *)&c->gb + ACCESSORY_END, (const uint8_t *)src + ACCESSORY_END,
+		                  sizeof c->gb - ACCESSORY_END);
+	} else {
+		SnapshotCopyBytes(&c->gb, src, sizeof c->gb);
+	}
 	/* The separately allocated memory, at the copy's own addresses. */
 	c->gb.ram = c->ram;
-	memcpy(c->ram, src->ram, src->ram_size);
+	SnapshotCopyBytes(c->ram, src->ram, src->ram_size);
 	c->gb.vram = c->vram;
-	memcpy(c->vram, src->vram, src->vram_size);
+	SnapshotCopyBytes(c->vram, src->vram, src->vram_size);
 	c->gb.mbc_ram = src->mbc_ram ? c->mbc_ram : NULL;
 	if (src->mbc_ram && !c->mbc_ram_synced)
-		memcpy(c->mbc_ram, src->mbc_ram, src->mbc_ram_size);
+		SnapshotCopyBytes(c->mbc_ram, src->mbc_ram, src->mbc_ram_size);
 #ifdef SNAPSHOT_VERIFY
 	if (src->mbc_ram && memcmp(c->mbc_ram, src->mbc_ram, src->mbc_ram_size))
 		abort();
@@ -214,7 +253,7 @@ bool SnapshotCopy(snapshot_copy_t *c, const GB_gameboy_t *src)
 	c->mbc_ram_synced = true;
 	c->gb.sgb = src->sgb ? c->sgb : NULL;
 	if (src->sgb)
-		memcpy(c->sgb, src->sgb, sizeof *c->sgb);
+		SnapshotCopyBytes(c->sgb, src->sgb, sizeof *c->sgb);
 	return true;
 }
 
