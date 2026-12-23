@@ -1,4 +1,5 @@
 #include "gb.h"
+#include "fastpath.h"
 #include <assert.h>
 #include <math.h>
 
@@ -162,11 +163,14 @@ void GB_set_key_state(GB_gameboy_t *gb, GB_key_t index, bool pressed)
 {
     assert(index >= 0 && index < GB_KEY_MAX);
     if (should_bounce(gb) && pressed != gb->keys[0][index]) {
+        GB_resolve_deferred_ppu_sync(gb); /* bounce reads display_cycles */
         gb->joypad_is_stable = false;
+        GB_ff_invalidate(gb);
         gb->key_bounce_timing[index] = bounce_for_key(gb, index);
     }
     gb->keys[0][index] = pressed;
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_set_key_state_for_player(GB_gameboy_t *gb, GB_key_t index, unsigned player, bool pressed)
@@ -174,11 +178,14 @@ void GB_set_key_state_for_player(GB_gameboy_t *gb, GB_key_t index, unsigned play
     assert(index >= 0 && index < GB_KEY_MAX);
     assert(player < 4);
     if (should_bounce(gb) && pressed != gb->keys[player][index]) {
+        GB_resolve_deferred_ppu_sync(gb); /* bounce reads display_cycles */
         gb->joypad_is_stable = false;
+        GB_ff_invalidate(gb);
         gb->key_bounce_timing[index] = bounce_for_key(gb, index);
     }
     gb->keys[player][index] = pressed;
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_set_key_mask(GB_gameboy_t *gb, GB_key_mask_t mask)
@@ -186,13 +193,16 @@ void GB_set_key_mask(GB_gameboy_t *gb, GB_key_mask_t mask)
     for (unsigned i = 0; i < GB_KEY_MAX; i++) {
         bool pressed = mask & (1 << i);
         if (should_bounce(gb) && pressed != gb->keys[0][i]) {
+            GB_resolve_deferred_ppu_sync(gb); /* bounce reads display_cycles */
             gb->joypad_is_stable = false;
+            GB_ff_invalidate(gb);
             gb->key_bounce_timing[i] = bounce_for_key(gb, i);
         }
         gb->keys[0][i] = pressed;
     }
     
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_set_key_mask_for_player(GB_gameboy_t *gb, GB_key_mask_t mask, unsigned player)
@@ -200,13 +210,16 @@ void GB_set_key_mask_for_player(GB_gameboy_t *gb, GB_key_mask_t mask, unsigned p
     for (unsigned i = 0; i < GB_KEY_MAX; i++) {
         bool pressed = mask & (1 << i);
         if (should_bounce(gb) && pressed != gb->keys[player][i]) {
+            GB_resolve_deferred_ppu_sync(gb); /* bounce reads display_cycles */
             gb->joypad_is_stable = false;
+            GB_ff_invalidate(gb);
             gb->key_bounce_timing[i] = bounce_for_key(gb, i);
         }
         gb->keys[player][i] = pressed;
     }
     
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_joypad_run(GB_gameboy_t *gb, unsigned cycles)
@@ -287,6 +300,7 @@ void GB_set_use_faux_analog_inputs(GB_gameboy_t *gb, unsigned player, bool use)
         gb->keys[player][key] = false;
     }
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_set_faux_analog_inputs(GB_gameboy_t *gb, unsigned player, double x, double y)
@@ -320,6 +334,7 @@ void GB_set_faux_analog_inputs(GB_gameboy_t *gb, unsigned player, double x, doub
         gb->faux_analog_inputs[player].y = round(y * multiplier);
     }
     gb->inputs_changed = true;
+    GB_ff_invalidate(gb);
 }
 
 void GB_update_faux_analog(GB_gameboy_t *gb)
@@ -334,6 +349,7 @@ void GB_update_faux_analog(GB_gameboy_t *gb)
              gb->faux_analog_inputs[i].y != 8 &&
              gb->faux_analog_inputs[i].y != -8)) {
             gb->joypad_is_stable = false;
+            GB_ff_invalidate(gb);
             return;
         }
     }

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include "gb.h"
+#include "fastpath.h"
 
 const GB_palette_t GB_PALETTE_GREY = {{{0x00, 0x00, 0x00}, {0x55, 0x55, 0x55}, {0xAA, 0xAA, 0xAA}, {0xFF, 0xFF, 0xFF}, {0xFF, 0xFF, 0xFF}}};
 const GB_palette_t GB_PALETTE_DMG  = {{{0x08, 0x18, 0x10}, {0x39, 0x61, 0x39}, {0x84, 0xA5, 0x63}, {0xC6, 0xDE, 0x8C}, {0xD2, 0xE6, 0xA6}}};
@@ -158,6 +159,7 @@ static void fifo_overlay_object_row(GB_fifo_t *fifo, uint8_t lower, uint8_t uppe
 #define MODE2_LENGTH (80)
 #define LINE_LENGTH (456)
 #define LINES (144)
+_Static_assert(LINE_LENGTH == GB_FASTPATH_LINE_LENGTH, "fastpath.h line length");
 #define WIDTH (160)
 #define BORDERED_WIDTH 256
 #define BORDERED_HEIGHT 224
@@ -172,6 +174,8 @@ typedef struct __attribute__((packed)) {
 
 void GB_display_vblank(GB_gameboy_t *gb, GB_vblank_type_t type)
 {
+    gb->ppu_sync_deferred = false; /* (line, state) identifies a window only within one frame */
+    GB_ff_invalidate(gb); // User callbacks below may change anything
     gb->vblank_just_occured = true;
     gb->cycles_since_vblank_callback = 0;
     gb->lcd_disabled_outside_of_vblank = false;
@@ -561,6 +565,7 @@ void GB_STAT_update(GB_gameboy_t *gb)
 
 void GB_lcd_off(GB_gameboy_t *gb)
 {
+    gb->ppu_sync_deferred = false;
     gb->cycles_for_line = 0;
     gb->display_state = 0;
     gb->display_cycles = 0;
@@ -610,6 +615,28 @@ static inline uint8_t oam_read(GB_gameboy_t *gb, uint8_t addr)
 
 static void add_object_from_index(GB_gameboy_t *gb, unsigned index)
 {
+    /* Speed patch: common case (no OAM DMA, OAM not blocked), with oam_read and the DMA checks
+       below resolved for that case. */
+    if (likely(gb->dma_current_dest == 0xA1 && !gb->oam_ppu_blocked)) {
+        uint8_t obj_y = gb->mode2_y_bus = gb->oam[index * 4];
+        uint8_t obj_x = gb->mode2_x_bus = gb->oam[index * 4 + 1];
+        if (unlikely(gb->n_visible_objs == 10)) return;
+        signed y = obj_y - 16;
+        if (likely(!(y <= gb->current_line && y + ((gb->io_registers[GB_IO_LCDC] & GB_LCDC_OBJ_SIZE)? 16 : 8) > gb->current_line))) return;
+        unsigned j = 0;
+        for (; j < gb->n_visible_objs; j++) {
+            if (gb->objects_x[j] <= obj_x) break;
+        }
+        memmove(gb->visible_objs + j + 1, gb->visible_objs + j, gb->n_visible_objs - j);
+        memmove(gb->objects_x + j + 1, gb->objects_x + j, gb->n_visible_objs - j);
+        memmove(gb->objects_y + j + 1, gb->objects_y + j, gb->n_visible_objs - j);
+        gb->visible_objs[j] = index;
+        gb->objects_x[j] = obj_x;
+        gb->objects_y[j] = obj_y;
+        gb->n_visible_objs++;
+        return;
+    }
+    
     if (likely(!GB_is_dma_active(gb) || gb->halted || gb->stopped)) {
         gb->mode2_y_bus = oam_read(gb, index * 4);
         gb->mode2_x_bus = oam_read(gb, index * 4 + 1);
@@ -1163,6 +1190,150 @@ static inline void get_tile_data(const GB_gameboy_t *gb, uint8_t tile_x, uint8_t
 
 }
 
+/* The state the slow mode 3 path leaves on a line that fits the exact-length batch (no objects, no
+   window, no DMA, see mode3_batching_length), without drawing: the fetcher, the FIFOs,
+   position_in_line and lcd_x. render_line draws the same pixels. A CPU read in the batch window that
+   ppu_read_sync_unobservable (memory.c) did not sync would, in SameBoy, have run the rest of the line
+   on the slow path, and this state stays observable after it (VRAM reads at the start of mode 0, the
+   tile_sel glitch, the next line's FIFO, save states). This is the loop below at `while (true)`
+   reduced to what such a line executes; built with GB_A4_CHECK, every exact-length batch is checked
+   against the real slow path (see a4_check_*). Registers, VRAM and the inputs of vram_read cannot
+   change inside the window without a sync, which resolves the deferral first. */
+static void mode3_exact_slow_end_state(GB_gameboy_t *gb)
+{
+    unsigned cycles = 0; // Only for dma_sync, which does nothing without OAM DMA
+    bool skipped = false;
+    while (true) {
+        /* Window handling: no window on this line, so this only clears wy_just_checked; no objects */
+        gb->wx_166_interrupt_glitch = false;
+        gb->wy_just_checked = false;
+        gb->object_fetch_aborted = false;
+        gb->during_object_fetch = false;
+        
+        /* render_pixel_if_possible without the drawing */
+        if (fifo_size(&gb->bg_fifo)) {
+            if (unlikely(gb->insert_bg_pixel)) {
+                gb->insert_bg_pixel = false;
+            }
+            else {
+                fifo_pop(&gb->bg_fifo);
+            }
+            if (fifo_size(&gb->oam_fifo)) {
+                fifo_pop(&gb->oam_fifo);
+            }
+            bool popped = true;
+            if (((uint8_t)(gb->position_in_line + 16) < 8)) {
+                if (gb->position_in_line == (uint8_t)-17) {
+                    gb->position_in_line = -16;
+                }
+                else if ((gb->position_in_line & 7) == (gb->io_registers[GB_IO_SCX] & 7)) {
+                    gb->position_in_line = -8;
+                }
+                else if (gb->window_is_being_fetched && (gb->position_in_line & 7) == 6 && (gb->io_registers[GB_IO_SCX] & 7) == 7) {
+                    gb->position_in_line = -8;
+                }
+                else if (gb->position_in_line == (uint8_t) -9) {
+                    gb->position_in_line = -16;
+                    popped = false;
+                }
+                else {
+                    gb->line_has_fractional_scrolling = true;
+                }
+            }
+            if (popped) {
+                gb->window_is_being_fetched = false;
+                /* Pixels at x >= 160 (including negative x) are dropped without moving lcd_x */
+                if (gb->position_in_line < 160 && !(gb->disable_rendering && !gb->sgb)) {
+                    gb->lcd_x++;
+                }
+                gb->position_in_line++;
+            }
+        }
+        
+        advance_fetcher_state_machine(gb, &cycles);
+        if (gb->position_in_line == 160) break;
+        
+        /* Past the fine scroll, every 8 dots repeat with the next tile and overwrite all the fetcher
+           state, so skip to the last two tiles */
+        if (!skipped && gb->position_in_line >= 8 && gb->position_in_line < 120) {
+            skipped = true;
+            uint8_t skip = (144 - gb->position_in_line) & ~7;
+            gb->position_in_line += skip;
+            if (!(gb->disable_rendering && !gb->sgb)) {
+                gb->lcd_x += skip;
+            }
+        }
+    }
+}
+
+#ifdef GB_A4_CHECK
+/* Runs the real slow path on a copy of the state at an exact-length batch and compares everything
+   saved with the batched state plus mode3_exact_slow_end_state at the same point (before state 22) */
+#include <stdio.h>
+#include <stdlib.h>
+static GB_gameboy_t *a4_check_copy, *a4_check_snap;
+static bool a4_check_active, a4_check_snapped;
+static uint32_t a4_check_screen[256 * 224];
+unsigned long a4_check_lines;
+__attribute__((destructor)) static void a4_check_report(void) { fprintf(stderr, "A4CHECK: %lu lines checked\n", a4_check_lines); }
+
+static void a4_check_begin(GB_gameboy_t *gb)
+{
+    if (!a4_check_copy) a4_check_copy = malloc(sizeof(*gb));
+    if (!a4_check_snap) a4_check_snap = malloc(sizeof(*gb));
+    a4_check_snapped = false;
+    GB_gameboy_t *c = a4_check_copy;
+    memcpy(c, gb, sizeof(*gb));
+    c->screen = a4_check_screen;
+    c->ppu_sync_deferred = false;
+    c->display_cycles = 0;
+    unsigned n = 0;
+    while (!a4_check_snapped) {
+        GB_display_run(c, 1, true);
+        if (++n > 4000) { fprintf(stderr, "A4CHECK: slow path did not reach state 22 (line %d)\n", gb->current_line); abort(); }
+    }
+    a4_check_active = true;
+}
+
+/* The end of mode 3 (skip_slow_mode_3) on the slow path of the copy */
+static void a4_check_mark(GB_gameboy_t *gb)
+{
+    if (gb == a4_check_copy && !a4_check_snapped) {
+        memcpy(a4_check_snap, gb, sizeof(*gb));
+        a4_check_snapped = true;
+    }
+}
+
+/* The same point on the batch: after render_line and the end state, before anything after mode 3 runs
+   (the CPU may run while the batch sleeps in state 4) */
+static void a4_check_end(GB_gameboy_t *gb)
+{
+    if (!a4_check_active) return;
+    a4_check_active = false;
+    a4_check_lines++;
+    GB_gameboy_t *c = a4_check_snap;
+    c->display_state = gb->display_state;
+    c->display_cycles = gb->display_cycles;
+    c->cycles_since_vblank_callback = gb->cycles_since_vblank_callback;
+    c->frame_repeat_countdown = gb->frame_repeat_countdown;
+    c->frame_parity_ticks = gb->frame_parity_ticks;
+    c->wy_check_modulo = gb->wy_check_modulo;
+    c->screen = gb->screen;
+    /* The CPU may run between the batch and this point; everything the slow mode 3 path writes lives
+       in the video section */
+    const uint8_t *a = (const uint8_t *)gb, *b = (const uint8_t *)c;
+    size_t end = GB_SECTION_OFFSET(video) + GB_SECTION_SIZE(video), bad = 0;
+    for (size_t i = GB_SECTION_OFFSET(video); i < end; i++) {
+        if (a[i] != b[i]) {
+            if (!bad) fprintf(stderr, "A4CHECK: line %d model %x SCX %02x LCDC %02x: ", gb->current_line, gb->model, gb->io_registers[GB_IO_SCX], gb->io_registers[GB_IO_LCDC]);
+            fprintf(stderr, "@%zu batch %02x slow %02x; ", i, a[i], b[i]);
+            if (++bad > 12) break;
+        }
+    }
+    if (bad) { fprintf(stderr, "\n"); abort(); }
+}
+#endif
+
 static void render_line(GB_gameboy_t *gb)
 {
     if (gb->disable_rendering) return;
@@ -1306,6 +1477,27 @@ activate_window:
         DO_PIXEL();
     }
     tile_x++;
+    
+    if (!check_window && object_buffer == (const void *)empty_object_buffer) {
+        /* Speed patch: no objects and no window check on the rest of this line, so DO_PIXEL reduces
+           to a palette lookup. Same pixels, same tile sequence, same final state as the loop below. */
+        uint8_t bgp_map[4];
+        for (unsigned k = 0; k < 4; k++) {
+            bgp_map[k] = gb->cgb_mode? k : ((gb->io_registers[GB_IO_BGP] >> (k << 1)) & 3);
+        }
+        while (pixels < 160 - 8) {
+            get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
+            const uint32_t *pal = gb->background_palettes_rgb + (attributes & 7) * 4;
+            unrolled for (unsigned i = 0; i < 8; i++) {
+                *(p++) = pal[bgp_map[((data0 >> 7) & 1) | ((data1 >> 6) & 2)]];
+                data0 <<= 1;
+                data1 <<= 1;
+            }
+            pixels += 8;
+            object_buffer_pointer += 8;
+            tile_x++;
+        }
+    }
     
     while (pixels < 160 - 8) {
         get_tile_data(gb, tile_x, y, map, &attributes, &data0, &data1);
@@ -1530,8 +1722,36 @@ static void update_frame_parity(GB_gameboy_t *gb)
  TODO: It seems that the STAT register's mode bits are always "late" by 4 T-cycles.
        The PPU logic can be greatly simplified if that delay is simply emulated.
  */
+static void display_run_full(GB_gameboy_t *gb, unsigned cycles, bool force);
+
 void GB_display_run(GB_gameboy_t *gb, unsigned cycles, bool force)
 {
+    /* Fast path: none of the special cases below apply and the state machine is still
+       sleeping after adding these cycles. */
+    if (likely(!force && GB_display_run_is_trivial(gb, cycles))) {
+        GB_display_run_trivial(gb, cycles);
+        return;
+    }
+    display_run_full(gb, cycles, force);
+    if (force) {
+        /* A forced run catches up a deferred sync: it either leaves the batch point on the slow path,
+           as the sync would have, or completes the batch, which applies the slow path's end state */
+        gb->ppu_sync_deferred = false;
+    }
+}
+
+/* GB_display_run(gb, cycles, false) without the trivial-run test, for the running fast-forward's wake
+   path (timing.c), which only gets here once its cached limit says the run may not be trivial. When
+   the run is trivial after all, display_run_full has the same effects as GB_display_run_trivial. */
+void GB_display_run_wake(GB_gameboy_t *gb, unsigned cycles)
+{
+    display_run_full(gb, cycles, false);
+}
+
+static noinline void display_run_full(GB_gameboy_t *gb, unsigned cycles, bool force)
+{
+    GB_ff_sync_display(gb); // The PPU counters of earlier calls within the running fast-forward (see fastpath.h)
+    gb->ff_display_limit = INT32_MIN; // Recomputed by the running fast-forward (see timing.c)
     if (gb->wy_triggered) {
         gb->wy_check_scheduled = false;
     }
@@ -1857,6 +2077,15 @@ void GB_display_run(GB_gameboy_t *gb, unsigned cycles, bool force)
                 GB_BATCHPOINT(gb, display, 3, gb->mode3_batching_length);
                 if (GB_BATCHED_CYCLES(gb, display) >= gb->mode3_batching_length) {
                     // Successfully batched!
+#ifdef GB_A4_CHECK
+                    if (gb->mode3_batching_length != 300) {
+                        a4_check_begin(gb);
+                        gb->ppu_sync_deferred = true; /* Check the end state on every exact-length line */
+                        gb->ppu_deferred_state = 3;
+                        gb->ppu_deferred_line = gb->current_line;
+                    }
+#endif
+                    uint8_t batch_lcd_x = gb->lcd_x; // position_in_line is -16 here (mode3_batching_length)
                     gb->lcd_x = gb->position_in_line = 160;
                     gb->cycles_for_line += gb->mode3_batching_length;
                     if (gb->sgb) {
@@ -1865,6 +2094,17 @@ void GB_display_run(GB_gameboy_t *gb, unsigned cycles, bool force)
                     else {
                         render_line(gb);
                     }
+                    if (unlikely(gb->ppu_sync_deferred) && gb->ppu_deferred_state == 3 && gb->ppu_deferred_line == gb->current_line) {
+                        /* A CPU read in the window was not synced; SameBoy would have left the batch point on
+                           the slow path there. Same pixels, but the slow path's end state. */
+                        gb->ppu_sync_deferred = false;
+                        gb->lcd_x = batch_lcd_x;
+                        gb->position_in_line = -16;
+                        mode3_exact_slow_end_state(gb);
+                    }
+#ifdef GB_A4_CHECK
+                    a4_check_end(gb);
+#endif
                     GB_SLEEP(gb, display, 4, gb->mode3_batching_length);
                     goto skip_slow_mode_3;
                 }
@@ -2041,6 +2281,9 @@ abort_fetching_object:
                 }
             }
 skip_slow_mode_3:
+#ifdef GB_A4_CHECK
+            a4_check_mark(gb);
+#endif
             gb->position_in_line = -16;
             gb->line_has_fractional_scrolling = false;
             

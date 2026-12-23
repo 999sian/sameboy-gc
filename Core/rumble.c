@@ -1,5 +1,6 @@
 #include "rumble.h"
 #include "gb.h"
+#include "fastpath.h"
 
 void GB_set_rumble_mode(GB_gameboy_t *gb, GB_rumble_mode_t mode)
 {
@@ -11,6 +12,7 @@ void GB_set_rumble_mode(GB_gameboy_t *gb, GB_rumble_mode_t mode)
 
 void GB_handle_rumble(GB_gameboy_t *gb)
 {
+    GB_ff_sync(gb); // The rumble counters (see GB_ff_sync)
     if (gb->rumble_callback) {
         if (gb->rumble_mode == GB_RUMBLE_DISABLED) {
             return;

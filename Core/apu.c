@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include "gb.h"
+#include "fastpath.h"
 
 /* Band limited synthesis loosely based on: http://www.slack.net/~ant/bl-synth/ */
 static int32_t band_limited_steps[GB_BAND_LIMITED_PHASES][GB_BAND_LIMITED_WIDTH];
@@ -325,13 +326,18 @@ static void render(GB_gameboy_t *gb)
     /* TODO: only measured on one DMG (CPU revision unconfirmed);
        DAC timing is assumed shared by all pre-CGB models. */
     bool delay_dac = !GB_is_cgb(gb) && gb->apu_output.max_cycles_per_sample != 1;
+    if (unlikely(gb->apu_output.dac_step_rate != gb->apu_output.sample_rate || !gb->apu_output.dac_decay_step)) {
+        gb->apu_output.dac_decay_step = ((double) DAC_DECAY_SPEED) / gb->apu_output.sample_rate;
+        gb->apu_output.dac_attack_step = ((double) DAC_ATTACK_SPEED) / gb->apu_output.sample_rate;
+        gb->apu_output.dac_step_rate = gb->apu_output.sample_rate;
+    }
 
     unrolled for (unsigned i = 0; i < GB_N_CHANNELS; i++) {
         double multiplier = CH_STEP;
         
         if (gb->model <= GB_MODEL_CGB_E) {
             if (!GB_apu_is_DAC_enabled(gb, i)) {
-                gb->apu_output.dac_discharge[i] -= ((double) DAC_DECAY_SPEED) / gb->apu_output.sample_rate;
+                gb->apu_output.dac_discharge[i] -= gb->apu_output.dac_decay_step;
                 if (gb->apu_output.dac_discharge[i] < 0) {
                     multiplier = 0;
                     gb->apu_output.dac_discharge[i] = 0;
@@ -341,7 +347,7 @@ static void render(GB_gameboy_t *gb)
                 }
             }
             else {
-                gb->apu_output.dac_discharge[i] += ((double) DAC_ATTACK_SPEED) / gb->apu_output.sample_rate;
+                gb->apu_output.dac_discharge[i] += gb->apu_output.dac_attack_step;
                 if (gb->apu_output.dac_discharge[i] > 1) {
                     gb->apu_output.dac_discharge[i] = 1;
                 }
@@ -882,8 +888,17 @@ static uint8_t read_wave_sample_bus(GB_gameboy_t *gb)
     return gb->io_registers[GB_IO_WAV_START + (gb->address_bus & 0xF)];
 }
 
+static void apu_run_full(GB_gameboy_t *gb, bool force);
+
 void GB_apu_run(GB_gameboy_t *gb, bool force)
 {
+    if (!force && likely(!GB_apu_may_need_run(gb))) return;
+    apu_run_full(gb, force);
+}
+
+static noinline void apu_run_full(GB_gameboy_t *gb, bool force)
+{
+    GB_ff_invalidate(gb);
     uint32_t clock_rate = GB_get_clock_rate(gb);
     bool orig_force = force;
     
@@ -894,7 +909,13 @@ restart:;
         (cycles + gb->apu_output.cycles_since_render >= gb->apu_output.max_cycles_per_sample) ||
         (gb->apu_output.sample_cycles >= clock_rate) ||
         (gb->apu.square_sweep_calculate_countdown || gb->apu.channel_1_restart_hold || gb->apu.square_sweep_calculate_countdown_reload_timer) ||
-        (gb->model <= GB_MODEL_CGB_E && (gb->apu.wave_channel.bugged_read_countdown || (gb->apu.wave_channel.enable && gb->apu.wave_channel.pulsed)))) {
+        (gb->model <= GB_MODEL_CGB_E && (gb->apu.wave_channel.bugged_read_countdown || (gb->apu.wave_channel.enable && gb->apu.wave_channel.pulsed &&
+                                         (!gb->apu.is_active[GB_WAVE] || gb->apu.noise_channel.dmg_delayed_start))))) {
+        /* An active wave channel only reads wave RAM (whose CPU accesses already force a run), so it
+           can be batched like the other channels. Only the inactive-but-pulsed path samples the
+           address bus every cycle and must not be batched.
+           The DMG delayed noise start splits a run and may render early from inside the split, so
+           keep the original per-step runs during that (6 cycle) window to stay bit-identical. */
         force = true;
     }
     if (!force) {
@@ -1108,6 +1129,25 @@ restart:;
             }
             // This while doesn't get an unlikely because the noise channel steps frequently enough
             while (cycles_left >= gb->apu.noise_channel.counter_countdown) {
+                /* Speed patch: apply all counter steps that cannot toggle the selected counter bit
+                   (all of them while the channel is inactive) in one go. Those steps only advance
+                   the counter, exactly like the body below does for them. */
+                {
+                    uint16_t mask = 1 << (gb->io_registers[GB_IO_NR43] >> 4);
+                    unsigned avail = 1 + (cycles_left - gb->apu.noise_channel.counter_countdown) / divisor;
+                    unsigned bulk = avail;
+                    if (gb->apu.is_active[GB_NOISE] && mask < 0x4000) {
+                        unsigned to_edge = mask - (gb->apu.noise_channel.counter & (mask - 1)); // This step toggles the bit
+                        if (to_edge - 1 < bulk) bulk = to_edge - 1;
+                    }
+                    if (bulk) {
+                        cycles_left -= gb->apu.noise_channel.counter_countdown + (bulk - 1) * divisor;
+                        gb->apu.noise_channel.counter_countdown = divisor;
+                        gb->apu.noise_channel.counter = (gb->apu.noise_channel.counter + bulk) & 0x3FFF;
+                        gb->apu.noise_channel.did_step_counter = true;
+                        continue;
+                    }
+                }
                 cycles_left -= gb->apu.noise_channel.counter_countdown;
                 gb->apu.noise_channel.counter_countdown = divisor;
                 uint16_t mask = 1 << (gb->io_registers[GB_IO_NR43] >> 4);
@@ -2294,6 +2334,7 @@ void GB_apu_write(GB_gameboy_t *gb, uint8_t reg, uint8_t value)
 
 void GB_set_sample_rate(GB_gameboy_t *gb, unsigned sample_rate)
 {
+    GB_ff_invalidate(gb);
     if (gb->apu_output.sample_rate != sample_rate) {
         GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
     }
@@ -2313,6 +2354,7 @@ void GB_set_sample_rate(GB_gameboy_t *gb, unsigned sample_rate)
 
 void GB_set_sample_rate_by_clocks(GB_gameboy_t *gb, double cycles_per_sample)
 {
+    GB_ff_invalidate(gb);
     GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
     if (cycles_per_sample == 0) {
         GB_set_sample_rate(gb, 0);
@@ -2525,6 +2567,7 @@ void GB_apu_vgm_write(GB_gameboy_t *gb, uint8_t reg, uint8_t value)
 
 int GB_start_audio_recording(GB_gameboy_t *gb, const char *path, GB_audio_format_t format)
 {
+    GB_ff_invalidate(gb);
     if (format != GB_AUDIO_FORMAT_VGM && gb->apu_output.sample_rate == 0) {
         return EINVAL;
     }
@@ -2591,6 +2634,7 @@ int GB_start_audio_recording(GB_gameboy_t *gb, const char *path, GB_audio_format
 }
 int GB_stop_audio_recording(GB_gameboy_t *gb)
 {
+    GB_ff_invalidate(gb);
     if (!gb->apu_output.output_file) {
         int ret  = gb->apu_output.output_error ?: -1;
         gb->apu_output.output_error = 0;

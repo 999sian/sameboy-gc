@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <assert.h>
 #include "gb.h"
+#include "fastpath.h"
 
 
 typedef void opcode_t(GB_gameboy_t *gb, uint8_t opcode);
@@ -82,13 +83,16 @@ static const conflict_t sgb_conflict_map[0x80] = {
     [GB_IO_SCX] = GB_CONFLICT_SCX_DMG_AND_CGB_DOUBLE,
 };
 
-static uint8_t cycle_read(GB_gameboy_t *gb, uint16_t addr)
+static inline __attribute__((always_inline)) uint8_t cycle_read(GB_gameboy_t *gb, uint16_t addr)
 {
     if (gb->pending_cycles) {
         GB_advance_cycles(gb, gb->pending_cycles);
     }
     gb->address_bus = addr;
-    uint8_t ret = GB_read_memory(gb, addr);
+    uint8_t ret;
+    if (!GB_read_memory_fast(gb, addr, &ret)) {
+        ret = GB_read_memory(gb, addr);
+    }
     gb->pending_cycles = 4;
     return ret;
 }
@@ -130,7 +134,9 @@ static void cycle_write(GB_gameboy_t *gb, uint16_t addr, uint8_t value)
     switch (conflict) {
         case GB_CONFLICT_READ_OLD:
             GB_advance_cycles(gb, gb->pending_cycles);
-            GB_write_memory(gb, addr, value);
+            if (!GB_write_memory_fast(gb, addr, value)) {
+                GB_write_memory(gb, addr, value);
+            }
             gb->pending_cycles = 4;
             break;
             
@@ -323,13 +329,16 @@ static void cycle_no_access(GB_gameboy_t *gb)
     gb->pending_cycles += 4;
 }
 
-static void cycle_oam_bug(GB_gameboy_t *gb, uint8_t register_id)
+static inline __attribute__((always_inline)) void cycle_oam_bug(GB_gameboy_t *gb, uint8_t register_id)
 {
     if (gb->pending_cycles) {
         GB_advance_cycles(gb, gb->pending_cycles);
     }
     gb->address_bus = gb->registers[register_id];
-    GB_trigger_oam_bug(gb, gb->registers[register_id]); /* Todo: test T-cycle timing */
+    /* GB_trigger_oam_bug only acts on non-CGB models for FE00-FEFF; skip the call otherwise */
+    if (unlikely(gb->model < GB_MODEL_CGB_0 && (gb->registers[register_id] & 0xFF00) == 0xFE00)) {
+        GB_trigger_oam_bug(gb, gb->registers[register_id]); /* Todo: test T-cycle timing */
+    }
     gb->pending_cycles = 4;
 }
 
@@ -350,12 +359,13 @@ static void ill(GB_gameboy_t *gb, uint8_t opcode)
     gb->halted = true;
 }
 
-static void nop(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void nop(GB_gameboy_t *gb, uint8_t opcode)
 {
 }
 
 static void enter_stop_mode(GB_gameboy_t *gb)
 {
+    GB_ff_invalidate(gb);
     GB_write_memory(gb, 0xFF00 + GB_IO_DIV, 0);
     if (!gb->ime) { // TODO: I don't trust this if,
         gb->div_cycles = -4; // Emulate the CPU-side DIV-reset signal being held
@@ -369,6 +379,7 @@ static void enter_stop_mode(GB_gameboy_t *gb)
 
 static void leave_stop_mode(GB_gameboy_t *gb)
 {
+    GB_ff_invalidate(gb);
     gb->stopped = false;
     if (gb->hdma_on_hblank && (gb->io_registers[GB_IO_STAT] & 3) == 0 && gb->allow_hdma_on_wake) {
         gb->hdma_on = true;
@@ -384,7 +395,9 @@ static void leave_stop_mode(GB_gameboy_t *gb)
 /* TODO: Speed switch timing needs far more tests. Double to single is wrong to avoid odd mode. */
 static void stop(GB_gameboy_t *gb, uint8_t opcode)
 {
+    GB_ff_sync(gb); // Reads double_speed_alignment (see GB_ff_sync)
     flush_pending_cycles(gb);
+    GB_resolve_deferred_ppu_sync(gb); // STOP and speed switches change what the slow mode 3 path reads
     GB_read_memory(gb, gb->pc); // Timing is completely unverified, and only affects STOP triggering the OAM bug
     if ((gb->io_registers[GB_IO_JOYP] & 0x30) != 0x30) {
         gb->joyp_accessed = true;
@@ -450,6 +463,7 @@ static void stop(GB_gameboy_t *gb, uint8_t opcode)
             gb->speed_switch_halt_countdown = 0;
         }
     }
+    GB_ff_invalidate(gb);
 }
 
 /* Operand naming conventions for functions:
@@ -463,7 +477,7 @@ static void stop(GB_gameboy_t *gb, uint8_t opcode)
    cc = condition code (z, nz, c, nc)
    */
 
-static void ld_rr_d16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_rr_d16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     uint16_t value;
@@ -473,21 +487,21 @@ static void ld_rr_d16(GB_gameboy_t *gb, uint8_t opcode)
     gb->registers[register_id] = value;
 }
 
-static void ld_drr_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_drr_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = (opcode >> 4) + 1;
     cycle_write(gb, gb->registers[register_id], gb->af >> 8);
 }
 
-static void inc_rr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void inc_rr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id = (opcode >> 4) + 1;
     cycle_oam_bug(gb, register_id);
     gb->registers[register_id]++;
 }
 
-static void inc_hr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void inc_hr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = ((opcode >> 4) + 1) & 0x03;
@@ -502,7 +516,7 @@ static void inc_hr(GB_gameboy_t *gb, uint8_t opcode)
         gb->af |= GB_ZERO_FLAG;
     }
 }
-static void dec_hr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void dec_hr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = ((opcode >> 4) + 1) & 0x03;
@@ -519,7 +533,7 @@ static void dec_hr(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_hr_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_hr_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = ((opcode >> 4) + 1) & 0x03;
@@ -527,7 +541,7 @@ static void ld_hr_d8(GB_gameboy_t *gb, uint8_t opcode)
     gb->registers[register_id] |= cycle_read(gb, gb->pc++) << 8;
 }
 
-static void rlca(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rlca(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry = (gb->af & 0x8000) != 0;
 
@@ -537,7 +551,7 @@ static void rlca(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rla(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rla(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool bit7 = (gb->af & 0x8000) != 0;
     bool carry = (gb->af & GB_CARRY_FLAG) != 0;
@@ -551,7 +565,7 @@ static void rla(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_da16_sp(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_da16_sp(GB_gameboy_t *gb, uint8_t opcode)
 {
     /* Todo: Verify order is correct */
     uint16_t addr;
@@ -561,7 +575,7 @@ static void ld_da16_sp(GB_gameboy_t *gb, uint8_t opcode)
     cycle_write(gb, addr + 1, gb->sp >> 8);
 }
 
-static void add_hl_rr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void add_hl_rr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t hl = gb->hl;
     uint16_t rr;
@@ -582,7 +596,7 @@ static void add_hl_rr(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_a_drr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_drr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = (opcode >> 4) + 1;
@@ -590,14 +604,14 @@ static void ld_a_drr(GB_gameboy_t *gb, uint8_t opcode)
     gb->af |= cycle_read(gb, gb->registers[register_id]) << 8;
 }
 
-static void dec_rr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void dec_rr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id = (opcode >> 4) + 1;
     cycle_oam_bug(gb, register_id);
     gb->registers[register_id]--;
 }
 
-static void inc_lr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void inc_lr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     uint8_t value;
@@ -616,7 +630,7 @@ static void inc_lr(GB_gameboy_t *gb, uint8_t opcode)
         gb->af |= GB_ZERO_FLAG;
     }
 }
-static void dec_lr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void dec_lr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     uint8_t value;
@@ -637,7 +651,7 @@ static void dec_lr(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_lr_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_lr_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = (opcode >> 4) + 1;
@@ -645,7 +659,7 @@ static void ld_lr_d8(GB_gameboy_t *gb, uint8_t opcode)
     gb->registers[register_id] |= cycle_read(gb, gb->pc++);
 }
 
-static void rrca(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rrca(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry = (gb->af & 0x100) != 0;
 
@@ -655,7 +669,7 @@ static void rrca(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rra(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rra(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool bit1 = (gb->af & 0x0100) != 0;
     bool carry = (gb->af & GB_CARRY_FLAG) != 0;
@@ -669,7 +683,7 @@ static void rra(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void jr_r8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void jr_r8(GB_gameboy_t *gb, uint8_t opcode)
 {
     int8_t offset = (int8_t)cycle_read(gb, gb->pc++);
     cycle_oam_bug(gb, GB_REGISTER_PC);
@@ -693,7 +707,7 @@ static bool condition_code(GB_gameboy_t *gb, uint8_t opcode)
     return false;
 }
 
-static void jr_cc_r8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void jr_cc_r8(GB_gameboy_t *gb, uint8_t opcode)
 {
     int8_t offset = cycle_read(gb, gb->pc++);
     if (condition_code(gb, opcode)) {
@@ -702,7 +716,7 @@ static void jr_cc_r8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void daa(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void daa(GB_gameboy_t *gb, uint8_t opcode)
 {
     int16_t result = gb->af >> 8;
 
@@ -739,47 +753,47 @@ static void daa(GB_gameboy_t *gb, uint8_t opcode)
     gb->af |= result << 8;
 }
 
-static void cpl(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void cpl(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af ^= 0xFF00;
     gb->af |= GB_HALF_CARRY_FLAG | GB_SUBTRACT_FLAG;
 }
 
-static void scf(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void scf(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af |= GB_CARRY_FLAG;
     gb->af &= ~(GB_HALF_CARRY_FLAG | GB_SUBTRACT_FLAG);
 }
 
-static void ccf(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ccf(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af ^= GB_CARRY_FLAG;
     gb->af &= ~(GB_HALF_CARRY_FLAG | GB_SUBTRACT_FLAG);
 }
 
-static void ld_dhli_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_dhli_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     cycle_write(gb, gb->hl++, gb->af >> 8);
 }
 
-static void ld_dhld_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_dhld_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     cycle_write(gb, gb->hl--, gb->af >> 8);
 }
 
-static void ld_a_dhli(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_dhli(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af &= 0xFF;
     gb->af |= cycle_read(gb, gb->hl++) << 8;
 }
 
-static void ld_a_dhld(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_dhld(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af &= 0xFF;
     gb->af |= cycle_read(gb, gb->hl--) << 8;
 }
 
-static void inc_dhl(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void inc_dhl(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     value = cycle_read(gb, gb->hl) + 1;
@@ -795,7 +809,7 @@ static void inc_dhl(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void dec_dhl(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void dec_dhl(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     value = cycle_read(gb, gb->hl) - 1;
@@ -812,13 +826,13 @@ static void dec_dhl(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_dhl_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_dhl_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t data = cycle_read(gb, gb->pc++);
     cycle_write(gb, gb->hl, data);
 }
 
-static uint8_t get_src_value(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) uint8_t get_src_value(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t src_register_id;
     uint8_t src_low;
@@ -836,7 +850,7 @@ static uint8_t get_src_value(GB_gameboy_t *gb, uint8_t opcode)
     return gb->registers[src_register_id] >> 8;
 }
 
-static void set_src_value(GB_gameboy_t *gb, uint8_t opcode, uint8_t value)
+static inline __attribute__((always_inline)) void set_src_value(GB_gameboy_t *gb, uint8_t opcode, uint8_t value)
 {
     uint8_t src_register_id;
     uint8_t src_low;
@@ -870,19 +884,19 @@ static void set_src_value(GB_gameboy_t *gb, uint8_t opcode, uint8_t value)
 /* Todo: It's probably wise to do the same to all opcodes. */
 
 #define LD_X_Y(x, y) \
-static void ld_##x##_##y(GB_gameboy_t *gb, uint8_t opcode) \
+static inline __attribute__((always_inline)) void ld_##x##_##y(GB_gameboy_t *gb, uint8_t opcode) \
 { \
     gb->x = gb->y;\
 }
 
 #define LD_X_DHL(x) \
-static void ld_##x##_##dhl(GB_gameboy_t *gb, uint8_t opcode) \
+static inline __attribute__((always_inline)) void ld_##x##_##dhl(GB_gameboy_t *gb, uint8_t opcode) \
 { \
 gb->x = cycle_read(gb, gb->hl); \
 }
 
 #define LD_DHL_Y(y) \
-static void ld_##dhl##_##y(GB_gameboy_t *gb, uint8_t opcode) \
+static inline __attribute__((always_inline)) void ld_##dhl##_##y(GB_gameboy_t *gb, uint8_t opcode) \
 { \
 cycle_write(gb, gb->hl, gb->y); \
 }
@@ -897,7 +911,7 @@ LD_DHL_Y(b) LD_DHL_Y(c) LD_DHL_Y(d) LD_DHL_Y(e) LD_DHL_Y(h) LD_DHL_Y(l)         
 LD_X_Y(a,b) LD_X_Y(a,c) LD_X_Y(a,d) LD_X_Y(a,e) LD_X_Y(a,h) LD_X_Y(a,l) LD_X_DHL(a)
 
 // fire the debugger if software breakpoints are enabled
-static void ld_b_b(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_b_b(GB_gameboy_t *gb, uint8_t opcode)
 {
 #ifndef GB_DISABLE_DEBUGGER
     if (gb->has_software_breakpoints) {
@@ -906,7 +920,7 @@ static void ld_b_b(GB_gameboy_t *gb, uint8_t opcode)
 #endif
 }
 
-static void add_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void add_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -923,7 +937,7 @@ static void add_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void adc_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void adc_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a, carry;
     value = get_src_value(gb, opcode);
@@ -942,7 +956,7 @@ static void adc_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sub_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sub_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -959,7 +973,7 @@ static void sub_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sbc_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sbc_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a, carry;
     value = get_src_value(gb, opcode);
@@ -978,7 +992,7 @@ static void sbc_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void and_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void and_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -989,7 +1003,7 @@ static void and_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void xor_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void xor_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -1000,7 +1014,7 @@ static void xor_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void or_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void or_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -1011,7 +1025,7 @@ static void or_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void cp_a_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void cp_a_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = get_src_value(gb, opcode);
@@ -1029,7 +1043,7 @@ static void cp_a_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void halt(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void halt(GB_gameboy_t *gb, uint8_t opcode)
 {
     cycle_read(gb, gb->pc);
     assert(gb->pending_cycles == 4);
@@ -1053,7 +1067,7 @@ static void halt(GB_gameboy_t *gb, uint8_t opcode)
     gb->just_halted = true;
 }
 
-static void pop_rr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void pop_rr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     register_id = ((opcode >> 4) + 1) & 3;
@@ -1062,7 +1076,7 @@ static void pop_rr(GB_gameboy_t *gb, uint8_t opcode)
     gb->af &= 0xFFF0; // Make sure we don't set impossible flags on F! See Blargg's PUSH AF test.
 }
 
-static void jp_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void jp_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t addr = cycle_read(gb, gb->pc++);
     addr |= (cycle_read(gb, gb->pc++) << 8);
@@ -1072,7 +1086,7 @@ static void jp_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void jp_a16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void jp_a16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t addr = cycle_read(gb, gb->pc);
     addr |= (cycle_read(gb, gb->pc + 1) << 8);
@@ -1081,7 +1095,7 @@ static void jp_a16(GB_gameboy_t *gb, uint8_t opcode)
     
 }
 
-static void call_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void call_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t call_addr = gb->pc - 1;
     uint16_t addr = cycle_read(gb, gb->pc++);
@@ -1096,7 +1110,7 @@ static void call_cc_a16(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void push_rr(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void push_rr(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t register_id;
     cycle_oam_bug(gb, GB_REGISTER_SP);
@@ -1105,7 +1119,7 @@ static void push_rr(GB_gameboy_t *gb, uint8_t opcode)
     cycle_write(gb, --gb->sp, (gb->registers[register_id]) & 0xFF);
 }
 
-static void add_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void add_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1122,7 +1136,7 @@ static void add_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void adc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void adc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a, carry;
     value = cycle_read(gb, gb->pc++);
@@ -1141,7 +1155,7 @@ static void adc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sub_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sub_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1158,7 +1172,7 @@ static void sub_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sbc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sbc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a, carry;
     value = cycle_read(gb, gb->pc++);
@@ -1177,7 +1191,7 @@ static void sbc_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void and_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void and_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1188,7 +1202,7 @@ static void and_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void xor_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void xor_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1199,7 +1213,7 @@ static void xor_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void or_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void or_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1210,7 +1224,7 @@ static void or_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void cp_a_d8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void cp_a_d8(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value, a;
     value = cycle_read(gb, gb->pc++);
@@ -1228,7 +1242,7 @@ static void cp_a_d8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rst(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rst(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t call_addr = gb->pc - 1;
     cycle_oam_bug(gb, GB_REGISTER_SP);
@@ -1238,7 +1252,7 @@ static void rst(GB_gameboy_t *gb, uint8_t opcode)
     GB_debugger_call_hook(gb, call_addr);
 }
 
-static void ret(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ret(GB_gameboy_t *gb, uint8_t opcode)
 {
     GB_debugger_ret_hook(gb);
     gb->pc = cycle_read(gb, gb->sp++);
@@ -1246,13 +1260,13 @@ static void ret(GB_gameboy_t *gb, uint8_t opcode)
     cycle_no_access(gb);
 }
 
-static void reti(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void reti(GB_gameboy_t *gb, uint8_t opcode)
 {
     ret(gb, opcode);
     gb->ime = true;
 }
 
-static void ret_cc(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ret_cc(GB_gameboy_t *gb, uint8_t opcode)
 {
     if (condition_code(gb, opcode)) {
         cycle_no_access(gb);
@@ -1263,7 +1277,7 @@ static void ret_cc(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void call_a16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void call_a16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t call_addr = gb->pc - 1;
     uint16_t addr = cycle_read(gb, gb->pc++);
@@ -1275,31 +1289,31 @@ static void call_a16(GB_gameboy_t *gb, uint8_t opcode)
     GB_debugger_call_hook(gb, call_addr);
 }
 
-static void ld_da8_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_da8_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t temp = cycle_read(gb, gb->pc++);
     cycle_write(gb, 0xFF00 + temp, gb->af >> 8);
 }
 
-static void ld_a_da8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_da8(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af &= 0xFF;
     uint8_t temp = cycle_read(gb, gb->pc++);
     gb->af |= cycle_read(gb, 0xFF00 + temp) << 8;
 }
 
-static void ld_dc_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_dc_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     cycle_write(gb, 0xFF00 + (gb->bc & 0xFF), gb->af >> 8);
 }
 
-static void ld_a_dc(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_dc(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->af &= 0xFF;
     gb->af |= cycle_read(gb, 0xFF00 + (gb->bc & 0xFF)) << 8;
 }
 
-static void add_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void add_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
 {
     int16_t offset;
     uint16_t sp = gb->sp;
@@ -1320,12 +1334,12 @@ static void add_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void jp_hl(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void jp_hl(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->pc = gb->hl;
 }
 
-static void ld_da16_a(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_da16_a(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t addr;
     addr = cycle_read(gb, gb->pc++);
@@ -1333,7 +1347,7 @@ static void ld_da16_a(GB_gameboy_t *gb, uint8_t opcode)
     cycle_write(gb, addr, gb->af >> 8);
 }
 
-static void ld_a_da16(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_a_da16(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint16_t addr;
     gb->af &= 0xFF;
@@ -1342,14 +1356,14 @@ static void ld_a_da16(GB_gameboy_t *gb, uint8_t opcode)
     gb->af |= cycle_read(gb, addr) << 8;
 }
 
-static void di(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void di(GB_gameboy_t *gb, uint8_t opcode)
 {
     /* DI is NOT delayed, not even on a CGB. Mooneye's di_timing-GS test fails on a CGB
        for different reasons. */
     gb->ime = false;
 }
 
-static void ei(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ei(GB_gameboy_t *gb, uint8_t opcode)
 {
     /* ei is actually "disable interrupts for one instruction, then enable them". */
     if (!gb->ime && !gb->ime_toggle) {
@@ -1357,7 +1371,7 @@ static void ei(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_hl_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_hl_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
 {
     int16_t offset;
     gb->af &= 0xFF00;
@@ -1374,13 +1388,13 @@ static void ld_hl_sp_r8(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void ld_sp_hl(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void ld_sp_hl(GB_gameboy_t *gb, uint8_t opcode)
 {
     gb->sp = gb->hl;
     cycle_oam_bug(gb, GB_REGISTER_HL);
 }
 
-static void rlc_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rlc_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry;
     uint8_t value;
@@ -1396,7 +1410,7 @@ static void rlc_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rrc_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rrc_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry;
     uint8_t value;
@@ -1413,7 +1427,7 @@ static void rrc_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rl_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rl_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry;
     uint8_t value;
@@ -1433,7 +1447,7 @@ static void rl_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void rr_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void rr_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     bool carry;
     uint8_t value;
@@ -1454,7 +1468,7 @@ static void rr_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sla_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sla_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     bool carry;
@@ -1470,7 +1484,7 @@ static void sla_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void sra_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void sra_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t bit7;
     uint8_t value;
@@ -1487,7 +1501,7 @@ static void sra_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void srl_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void srl_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     value = get_src_value(gb, opcode);
@@ -1501,7 +1515,7 @@ static void srl_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void swap_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void swap_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     value = get_src_value(gb, opcode);
@@ -1512,7 +1526,7 @@ static void swap_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void bit_r(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void bit_r(GB_gameboy_t *gb, uint8_t opcode)
 {
     uint8_t value;
     uint8_t bit;
@@ -1533,78 +1547,544 @@ static void bit_r(GB_gameboy_t *gb, uint8_t opcode)
     }
 }
 
-static void cb_prefix(GB_gameboy_t *gb, uint8_t opcode)
+static inline __attribute__((always_inline)) void cb_prefix(GB_gameboy_t *gb, uint8_t opcode)
 {
     opcode = cycle_read(gb, gb->pc++);
-    switch (opcode >> 3) {
-        case 0:
-            rlc_r(gb, opcode);
-            break;
-        case 1:
-            rrc_r(gb, opcode);
-            break;
-        case 2:
-            rl_r(gb, opcode);
-            break;
-        case 3:
-            rr_r(gb, opcode);
-            break;
-        case 4:
-            sla_r(gb, opcode);
-            break;
-        case 5:
-            sra_r(gb, opcode);
-            break;
-        case 6:
-            swap_r(gb, opcode);
-            break;
-        case 7:
-            srl_r(gb, opcode);
-            break;
-        default:
-            bit_r(gb, opcode);
-            break;
+    /* Track A: switch dispatch with constant opcodes (same handlers as the upstream opcode >> 3 switch) */
+    switch (opcode) {
+        case 0x00: rlc_r(gb, 0x00); break;
+        case 0x01: rlc_r(gb, 0x01); break;
+        case 0x02: rlc_r(gb, 0x02); break;
+        case 0x03: rlc_r(gb, 0x03); break;
+        case 0x04: rlc_r(gb, 0x04); break;
+        case 0x05: rlc_r(gb, 0x05); break;
+        case 0x06: rlc_r(gb, 0x06); break;
+        case 0x07: rlc_r(gb, 0x07); break;
+        case 0x08: rrc_r(gb, 0x08); break;
+        case 0x09: rrc_r(gb, 0x09); break;
+        case 0x0a: rrc_r(gb, 0x0a); break;
+        case 0x0b: rrc_r(gb, 0x0b); break;
+        case 0x0c: rrc_r(gb, 0x0c); break;
+        case 0x0d: rrc_r(gb, 0x0d); break;
+        case 0x0e: rrc_r(gb, 0x0e); break;
+        case 0x0f: rrc_r(gb, 0x0f); break;
+        case 0x10: rl_r(gb, 0x10); break;
+        case 0x11: rl_r(gb, 0x11); break;
+        case 0x12: rl_r(gb, 0x12); break;
+        case 0x13: rl_r(gb, 0x13); break;
+        case 0x14: rl_r(gb, 0x14); break;
+        case 0x15: rl_r(gb, 0x15); break;
+        case 0x16: rl_r(gb, 0x16); break;
+        case 0x17: rl_r(gb, 0x17); break;
+        case 0x18: rr_r(gb, 0x18); break;
+        case 0x19: rr_r(gb, 0x19); break;
+        case 0x1a: rr_r(gb, 0x1a); break;
+        case 0x1b: rr_r(gb, 0x1b); break;
+        case 0x1c: rr_r(gb, 0x1c); break;
+        case 0x1d: rr_r(gb, 0x1d); break;
+        case 0x1e: rr_r(gb, 0x1e); break;
+        case 0x1f: rr_r(gb, 0x1f); break;
+        case 0x20: sla_r(gb, 0x20); break;
+        case 0x21: sla_r(gb, 0x21); break;
+        case 0x22: sla_r(gb, 0x22); break;
+        case 0x23: sla_r(gb, 0x23); break;
+        case 0x24: sla_r(gb, 0x24); break;
+        case 0x25: sla_r(gb, 0x25); break;
+        case 0x26: sla_r(gb, 0x26); break;
+        case 0x27: sla_r(gb, 0x27); break;
+        case 0x28: sra_r(gb, 0x28); break;
+        case 0x29: sra_r(gb, 0x29); break;
+        case 0x2a: sra_r(gb, 0x2a); break;
+        case 0x2b: sra_r(gb, 0x2b); break;
+        case 0x2c: sra_r(gb, 0x2c); break;
+        case 0x2d: sra_r(gb, 0x2d); break;
+        case 0x2e: sra_r(gb, 0x2e); break;
+        case 0x2f: sra_r(gb, 0x2f); break;
+        case 0x30: swap_r(gb, 0x30); break;
+        case 0x31: swap_r(gb, 0x31); break;
+        case 0x32: swap_r(gb, 0x32); break;
+        case 0x33: swap_r(gb, 0x33); break;
+        case 0x34: swap_r(gb, 0x34); break;
+        case 0x35: swap_r(gb, 0x35); break;
+        case 0x36: swap_r(gb, 0x36); break;
+        case 0x37: swap_r(gb, 0x37); break;
+        case 0x38: srl_r(gb, 0x38); break;
+        case 0x39: srl_r(gb, 0x39); break;
+        case 0x3a: srl_r(gb, 0x3a); break;
+        case 0x3b: srl_r(gb, 0x3b); break;
+        case 0x3c: srl_r(gb, 0x3c); break;
+        case 0x3d: srl_r(gb, 0x3d); break;
+        case 0x3e: srl_r(gb, 0x3e); break;
+        case 0x3f: srl_r(gb, 0x3f); break;
+        case 0x40: bit_r(gb, 0x40); break;
+        case 0x41: bit_r(gb, 0x41); break;
+        case 0x42: bit_r(gb, 0x42); break;
+        case 0x43: bit_r(gb, 0x43); break;
+        case 0x44: bit_r(gb, 0x44); break;
+        case 0x45: bit_r(gb, 0x45); break;
+        case 0x46: bit_r(gb, 0x46); break;
+        case 0x47: bit_r(gb, 0x47); break;
+        case 0x48: bit_r(gb, 0x48); break;
+        case 0x49: bit_r(gb, 0x49); break;
+        case 0x4a: bit_r(gb, 0x4a); break;
+        case 0x4b: bit_r(gb, 0x4b); break;
+        case 0x4c: bit_r(gb, 0x4c); break;
+        case 0x4d: bit_r(gb, 0x4d); break;
+        case 0x4e: bit_r(gb, 0x4e); break;
+        case 0x4f: bit_r(gb, 0x4f); break;
+        case 0x50: bit_r(gb, 0x50); break;
+        case 0x51: bit_r(gb, 0x51); break;
+        case 0x52: bit_r(gb, 0x52); break;
+        case 0x53: bit_r(gb, 0x53); break;
+        case 0x54: bit_r(gb, 0x54); break;
+        case 0x55: bit_r(gb, 0x55); break;
+        case 0x56: bit_r(gb, 0x56); break;
+        case 0x57: bit_r(gb, 0x57); break;
+        case 0x58: bit_r(gb, 0x58); break;
+        case 0x59: bit_r(gb, 0x59); break;
+        case 0x5a: bit_r(gb, 0x5a); break;
+        case 0x5b: bit_r(gb, 0x5b); break;
+        case 0x5c: bit_r(gb, 0x5c); break;
+        case 0x5d: bit_r(gb, 0x5d); break;
+        case 0x5e: bit_r(gb, 0x5e); break;
+        case 0x5f: bit_r(gb, 0x5f); break;
+        case 0x60: bit_r(gb, 0x60); break;
+        case 0x61: bit_r(gb, 0x61); break;
+        case 0x62: bit_r(gb, 0x62); break;
+        case 0x63: bit_r(gb, 0x63); break;
+        case 0x64: bit_r(gb, 0x64); break;
+        case 0x65: bit_r(gb, 0x65); break;
+        case 0x66: bit_r(gb, 0x66); break;
+        case 0x67: bit_r(gb, 0x67); break;
+        case 0x68: bit_r(gb, 0x68); break;
+        case 0x69: bit_r(gb, 0x69); break;
+        case 0x6a: bit_r(gb, 0x6a); break;
+        case 0x6b: bit_r(gb, 0x6b); break;
+        case 0x6c: bit_r(gb, 0x6c); break;
+        case 0x6d: bit_r(gb, 0x6d); break;
+        case 0x6e: bit_r(gb, 0x6e); break;
+        case 0x6f: bit_r(gb, 0x6f); break;
+        case 0x70: bit_r(gb, 0x70); break;
+        case 0x71: bit_r(gb, 0x71); break;
+        case 0x72: bit_r(gb, 0x72); break;
+        case 0x73: bit_r(gb, 0x73); break;
+        case 0x74: bit_r(gb, 0x74); break;
+        case 0x75: bit_r(gb, 0x75); break;
+        case 0x76: bit_r(gb, 0x76); break;
+        case 0x77: bit_r(gb, 0x77); break;
+        case 0x78: bit_r(gb, 0x78); break;
+        case 0x79: bit_r(gb, 0x79); break;
+        case 0x7a: bit_r(gb, 0x7a); break;
+        case 0x7b: bit_r(gb, 0x7b); break;
+        case 0x7c: bit_r(gb, 0x7c); break;
+        case 0x7d: bit_r(gb, 0x7d); break;
+        case 0x7e: bit_r(gb, 0x7e); break;
+        case 0x7f: bit_r(gb, 0x7f); break;
+        case 0x80: bit_r(gb, 0x80); break;
+        case 0x81: bit_r(gb, 0x81); break;
+        case 0x82: bit_r(gb, 0x82); break;
+        case 0x83: bit_r(gb, 0x83); break;
+        case 0x84: bit_r(gb, 0x84); break;
+        case 0x85: bit_r(gb, 0x85); break;
+        case 0x86: bit_r(gb, 0x86); break;
+        case 0x87: bit_r(gb, 0x87); break;
+        case 0x88: bit_r(gb, 0x88); break;
+        case 0x89: bit_r(gb, 0x89); break;
+        case 0x8a: bit_r(gb, 0x8a); break;
+        case 0x8b: bit_r(gb, 0x8b); break;
+        case 0x8c: bit_r(gb, 0x8c); break;
+        case 0x8d: bit_r(gb, 0x8d); break;
+        case 0x8e: bit_r(gb, 0x8e); break;
+        case 0x8f: bit_r(gb, 0x8f); break;
+        case 0x90: bit_r(gb, 0x90); break;
+        case 0x91: bit_r(gb, 0x91); break;
+        case 0x92: bit_r(gb, 0x92); break;
+        case 0x93: bit_r(gb, 0x93); break;
+        case 0x94: bit_r(gb, 0x94); break;
+        case 0x95: bit_r(gb, 0x95); break;
+        case 0x96: bit_r(gb, 0x96); break;
+        case 0x97: bit_r(gb, 0x97); break;
+        case 0x98: bit_r(gb, 0x98); break;
+        case 0x99: bit_r(gb, 0x99); break;
+        case 0x9a: bit_r(gb, 0x9a); break;
+        case 0x9b: bit_r(gb, 0x9b); break;
+        case 0x9c: bit_r(gb, 0x9c); break;
+        case 0x9d: bit_r(gb, 0x9d); break;
+        case 0x9e: bit_r(gb, 0x9e); break;
+        case 0x9f: bit_r(gb, 0x9f); break;
+        case 0xa0: bit_r(gb, 0xa0); break;
+        case 0xa1: bit_r(gb, 0xa1); break;
+        case 0xa2: bit_r(gb, 0xa2); break;
+        case 0xa3: bit_r(gb, 0xa3); break;
+        case 0xa4: bit_r(gb, 0xa4); break;
+        case 0xa5: bit_r(gb, 0xa5); break;
+        case 0xa6: bit_r(gb, 0xa6); break;
+        case 0xa7: bit_r(gb, 0xa7); break;
+        case 0xa8: bit_r(gb, 0xa8); break;
+        case 0xa9: bit_r(gb, 0xa9); break;
+        case 0xaa: bit_r(gb, 0xaa); break;
+        case 0xab: bit_r(gb, 0xab); break;
+        case 0xac: bit_r(gb, 0xac); break;
+        case 0xad: bit_r(gb, 0xad); break;
+        case 0xae: bit_r(gb, 0xae); break;
+        case 0xaf: bit_r(gb, 0xaf); break;
+        case 0xb0: bit_r(gb, 0xb0); break;
+        case 0xb1: bit_r(gb, 0xb1); break;
+        case 0xb2: bit_r(gb, 0xb2); break;
+        case 0xb3: bit_r(gb, 0xb3); break;
+        case 0xb4: bit_r(gb, 0xb4); break;
+        case 0xb5: bit_r(gb, 0xb5); break;
+        case 0xb6: bit_r(gb, 0xb6); break;
+        case 0xb7: bit_r(gb, 0xb7); break;
+        case 0xb8: bit_r(gb, 0xb8); break;
+        case 0xb9: bit_r(gb, 0xb9); break;
+        case 0xba: bit_r(gb, 0xba); break;
+        case 0xbb: bit_r(gb, 0xbb); break;
+        case 0xbc: bit_r(gb, 0xbc); break;
+        case 0xbd: bit_r(gb, 0xbd); break;
+        case 0xbe: bit_r(gb, 0xbe); break;
+        case 0xbf: bit_r(gb, 0xbf); break;
+        case 0xc0: bit_r(gb, 0xc0); break;
+        case 0xc1: bit_r(gb, 0xc1); break;
+        case 0xc2: bit_r(gb, 0xc2); break;
+        case 0xc3: bit_r(gb, 0xc3); break;
+        case 0xc4: bit_r(gb, 0xc4); break;
+        case 0xc5: bit_r(gb, 0xc5); break;
+        case 0xc6: bit_r(gb, 0xc6); break;
+        case 0xc7: bit_r(gb, 0xc7); break;
+        case 0xc8: bit_r(gb, 0xc8); break;
+        case 0xc9: bit_r(gb, 0xc9); break;
+        case 0xca: bit_r(gb, 0xca); break;
+        case 0xcb: bit_r(gb, 0xcb); break;
+        case 0xcc: bit_r(gb, 0xcc); break;
+        case 0xcd: bit_r(gb, 0xcd); break;
+        case 0xce: bit_r(gb, 0xce); break;
+        case 0xcf: bit_r(gb, 0xcf); break;
+        case 0xd0: bit_r(gb, 0xd0); break;
+        case 0xd1: bit_r(gb, 0xd1); break;
+        case 0xd2: bit_r(gb, 0xd2); break;
+        case 0xd3: bit_r(gb, 0xd3); break;
+        case 0xd4: bit_r(gb, 0xd4); break;
+        case 0xd5: bit_r(gb, 0xd5); break;
+        case 0xd6: bit_r(gb, 0xd6); break;
+        case 0xd7: bit_r(gb, 0xd7); break;
+        case 0xd8: bit_r(gb, 0xd8); break;
+        case 0xd9: bit_r(gb, 0xd9); break;
+        case 0xda: bit_r(gb, 0xda); break;
+        case 0xdb: bit_r(gb, 0xdb); break;
+        case 0xdc: bit_r(gb, 0xdc); break;
+        case 0xdd: bit_r(gb, 0xdd); break;
+        case 0xde: bit_r(gb, 0xde); break;
+        case 0xdf: bit_r(gb, 0xdf); break;
+        case 0xe0: bit_r(gb, 0xe0); break;
+        case 0xe1: bit_r(gb, 0xe1); break;
+        case 0xe2: bit_r(gb, 0xe2); break;
+        case 0xe3: bit_r(gb, 0xe3); break;
+        case 0xe4: bit_r(gb, 0xe4); break;
+        case 0xe5: bit_r(gb, 0xe5); break;
+        case 0xe6: bit_r(gb, 0xe6); break;
+        case 0xe7: bit_r(gb, 0xe7); break;
+        case 0xe8: bit_r(gb, 0xe8); break;
+        case 0xe9: bit_r(gb, 0xe9); break;
+        case 0xea: bit_r(gb, 0xea); break;
+        case 0xeb: bit_r(gb, 0xeb); break;
+        case 0xec: bit_r(gb, 0xec); break;
+        case 0xed: bit_r(gb, 0xed); break;
+        case 0xee: bit_r(gb, 0xee); break;
+        case 0xef: bit_r(gb, 0xef); break;
+        case 0xf0: bit_r(gb, 0xf0); break;
+        case 0xf1: bit_r(gb, 0xf1); break;
+        case 0xf2: bit_r(gb, 0xf2); break;
+        case 0xf3: bit_r(gb, 0xf3); break;
+        case 0xf4: bit_r(gb, 0xf4); break;
+        case 0xf5: bit_r(gb, 0xf5); break;
+        case 0xf6: bit_r(gb, 0xf6); break;
+        case 0xf7: bit_r(gb, 0xf7); break;
+        case 0xf8: bit_r(gb, 0xf8); break;
+        case 0xf9: bit_r(gb, 0xf9); break;
+        case 0xfa: bit_r(gb, 0xfa); break;
+        case 0xfb: bit_r(gb, 0xfb); break;
+        case 0xfc: bit_r(gb, 0xfc); break;
+        case 0xfd: bit_r(gb, 0xfd); break;
+        case 0xfe: bit_r(gb, 0xfe); break;
+        case 0xff: bit_r(gb, 0xff); break;
+    }
+}
+/* Track A: switch dispatch. Every handler is inlined with a constant opcode, so operand decoding
+   folds away and there is no indirect call or handler prologue. Same handlers, same order of effects. */
+static inline __attribute__((always_inline)) void execute_opcode(GB_gameboy_t *gb, uint8_t opcode)
+{
+    switch (opcode) {
+        case 0x00: nop(gb, 0x00); break;
+        case 0x01: ld_rr_d16(gb, 0x01); break;
+        case 0x02: ld_drr_a(gb, 0x02); break;
+        case 0x03: inc_rr(gb, 0x03); break;
+        case 0x04: inc_hr(gb, 0x04); break;
+        case 0x05: dec_hr(gb, 0x05); break;
+        case 0x06: ld_hr_d8(gb, 0x06); break;
+        case 0x07: rlca(gb, 0x07); break;
+        case 0x08: ld_da16_sp(gb, 0x08); break;
+        case 0x09: add_hl_rr(gb, 0x09); break;
+        case 0x0a: ld_a_drr(gb, 0x0a); break;
+        case 0x0b: dec_rr(gb, 0x0b); break;
+        case 0x0c: inc_lr(gb, 0x0c); break;
+        case 0x0d: dec_lr(gb, 0x0d); break;
+        case 0x0e: ld_lr_d8(gb, 0x0e); break;
+        case 0x0f: rrca(gb, 0x0f); break;
+        case 0x10: stop(gb, 0x10); break;
+        case 0x11: ld_rr_d16(gb, 0x11); break;
+        case 0x12: ld_drr_a(gb, 0x12); break;
+        case 0x13: inc_rr(gb, 0x13); break;
+        case 0x14: inc_hr(gb, 0x14); break;
+        case 0x15: dec_hr(gb, 0x15); break;
+        case 0x16: ld_hr_d8(gb, 0x16); break;
+        case 0x17: rla(gb, 0x17); break;
+        case 0x18: jr_r8(gb, 0x18); break;
+        case 0x19: add_hl_rr(gb, 0x19); break;
+        case 0x1a: ld_a_drr(gb, 0x1a); break;
+        case 0x1b: dec_rr(gb, 0x1b); break;
+        case 0x1c: inc_lr(gb, 0x1c); break;
+        case 0x1d: dec_lr(gb, 0x1d); break;
+        case 0x1e: ld_lr_d8(gb, 0x1e); break;
+        case 0x1f: rra(gb, 0x1f); break;
+        case 0x20: jr_cc_r8(gb, 0x20); break;
+        case 0x21: ld_rr_d16(gb, 0x21); break;
+        case 0x22: ld_dhli_a(gb, 0x22); break;
+        case 0x23: inc_rr(gb, 0x23); break;
+        case 0x24: inc_hr(gb, 0x24); break;
+        case 0x25: dec_hr(gb, 0x25); break;
+        case 0x26: ld_hr_d8(gb, 0x26); break;
+        case 0x27: daa(gb, 0x27); break;
+        case 0x28: jr_cc_r8(gb, 0x28); break;
+        case 0x29: add_hl_rr(gb, 0x29); break;
+        case 0x2a: ld_a_dhli(gb, 0x2a); break;
+        case 0x2b: dec_rr(gb, 0x2b); break;
+        case 0x2c: inc_lr(gb, 0x2c); break;
+        case 0x2d: dec_lr(gb, 0x2d); break;
+        case 0x2e: ld_lr_d8(gb, 0x2e); break;
+        case 0x2f: cpl(gb, 0x2f); break;
+        case 0x30: jr_cc_r8(gb, 0x30); break;
+        case 0x31: ld_rr_d16(gb, 0x31); break;
+        case 0x32: ld_dhld_a(gb, 0x32); break;
+        case 0x33: inc_rr(gb, 0x33); break;
+        case 0x34: inc_dhl(gb, 0x34); break;
+        case 0x35: dec_dhl(gb, 0x35); break;
+        case 0x36: ld_dhl_d8(gb, 0x36); break;
+        case 0x37: scf(gb, 0x37); break;
+        case 0x38: jr_cc_r8(gb, 0x38); break;
+        case 0x39: add_hl_rr(gb, 0x39); break;
+        case 0x3a: ld_a_dhld(gb, 0x3a); break;
+        case 0x3b: dec_rr(gb, 0x3b); break;
+        case 0x3c: inc_hr(gb, 0x3c); break;
+        case 0x3d: dec_hr(gb, 0x3d); break;
+        case 0x3e: ld_hr_d8(gb, 0x3e); break;
+        case 0x3f: ccf(gb, 0x3f); break;
+        case 0x40: ld_b_b(gb, 0x40); break;
+        case 0x41: ld_b_c(gb, 0x41); break;
+        case 0x42: ld_b_d(gb, 0x42); break;
+        case 0x43: ld_b_e(gb, 0x43); break;
+        case 0x44: ld_b_h(gb, 0x44); break;
+        case 0x45: ld_b_l(gb, 0x45); break;
+        case 0x46: ld_b_dhl(gb, 0x46); break;
+        case 0x47: ld_b_a(gb, 0x47); break;
+        case 0x48: ld_c_b(gb, 0x48); break;
+        case 0x49: nop(gb, 0x49); break;
+        case 0x4a: ld_c_d(gb, 0x4a); break;
+        case 0x4b: ld_c_e(gb, 0x4b); break;
+        case 0x4c: ld_c_h(gb, 0x4c); break;
+        case 0x4d: ld_c_l(gb, 0x4d); break;
+        case 0x4e: ld_c_dhl(gb, 0x4e); break;
+        case 0x4f: ld_c_a(gb, 0x4f); break;
+        case 0x50: ld_d_b(gb, 0x50); break;
+        case 0x51: ld_d_c(gb, 0x51); break;
+        case 0x52: nop(gb, 0x52); break;
+        case 0x53: ld_d_e(gb, 0x53); break;
+        case 0x54: ld_d_h(gb, 0x54); break;
+        case 0x55: ld_d_l(gb, 0x55); break;
+        case 0x56: ld_d_dhl(gb, 0x56); break;
+        case 0x57: ld_d_a(gb, 0x57); break;
+        case 0x58: ld_e_b(gb, 0x58); break;
+        case 0x59: ld_e_c(gb, 0x59); break;
+        case 0x5a: ld_e_d(gb, 0x5a); break;
+        case 0x5b: nop(gb, 0x5b); break;
+        case 0x5c: ld_e_h(gb, 0x5c); break;
+        case 0x5d: ld_e_l(gb, 0x5d); break;
+        case 0x5e: ld_e_dhl(gb, 0x5e); break;
+        case 0x5f: ld_e_a(gb, 0x5f); break;
+        case 0x60: ld_h_b(gb, 0x60); break;
+        case 0x61: ld_h_c(gb, 0x61); break;
+        case 0x62: ld_h_d(gb, 0x62); break;
+        case 0x63: ld_h_e(gb, 0x63); break;
+        case 0x64: nop(gb, 0x64); break;
+        case 0x65: ld_h_l(gb, 0x65); break;
+        case 0x66: ld_h_dhl(gb, 0x66); break;
+        case 0x67: ld_h_a(gb, 0x67); break;
+        case 0x68: ld_l_b(gb, 0x68); break;
+        case 0x69: ld_l_c(gb, 0x69); break;
+        case 0x6a: ld_l_d(gb, 0x6a); break;
+        case 0x6b: ld_l_e(gb, 0x6b); break;
+        case 0x6c: ld_l_h(gb, 0x6c); break;
+        case 0x6d: nop(gb, 0x6d); break;
+        case 0x6e: ld_l_dhl(gb, 0x6e); break;
+        case 0x6f: ld_l_a(gb, 0x6f); break;
+        case 0x70: ld_dhl_b(gb, 0x70); break;
+        case 0x71: ld_dhl_c(gb, 0x71); break;
+        case 0x72: ld_dhl_d(gb, 0x72); break;
+        case 0x73: ld_dhl_e(gb, 0x73); break;
+        case 0x74: ld_dhl_h(gb, 0x74); break;
+        case 0x75: ld_dhl_l(gb, 0x75); break;
+        case 0x76: halt(gb, 0x76); break;
+        case 0x77: ld_dhl_a(gb, 0x77); break;
+        case 0x78: ld_a_b(gb, 0x78); break;
+        case 0x79: ld_a_c(gb, 0x79); break;
+        case 0x7a: ld_a_d(gb, 0x7a); break;
+        case 0x7b: ld_a_e(gb, 0x7b); break;
+        case 0x7c: ld_a_h(gb, 0x7c); break;
+        case 0x7d: ld_a_l(gb, 0x7d); break;
+        case 0x7e: ld_a_dhl(gb, 0x7e); break;
+        case 0x7f: nop(gb, 0x7f); break;
+        case 0x80: add_a_r(gb, 0x80); break;
+        case 0x81: add_a_r(gb, 0x81); break;
+        case 0x82: add_a_r(gb, 0x82); break;
+        case 0x83: add_a_r(gb, 0x83); break;
+        case 0x84: add_a_r(gb, 0x84); break;
+        case 0x85: add_a_r(gb, 0x85); break;
+        case 0x86: add_a_r(gb, 0x86); break;
+        case 0x87: add_a_r(gb, 0x87); break;
+        case 0x88: adc_a_r(gb, 0x88); break;
+        case 0x89: adc_a_r(gb, 0x89); break;
+        case 0x8a: adc_a_r(gb, 0x8a); break;
+        case 0x8b: adc_a_r(gb, 0x8b); break;
+        case 0x8c: adc_a_r(gb, 0x8c); break;
+        case 0x8d: adc_a_r(gb, 0x8d); break;
+        case 0x8e: adc_a_r(gb, 0x8e); break;
+        case 0x8f: adc_a_r(gb, 0x8f); break;
+        case 0x90: sub_a_r(gb, 0x90); break;
+        case 0x91: sub_a_r(gb, 0x91); break;
+        case 0x92: sub_a_r(gb, 0x92); break;
+        case 0x93: sub_a_r(gb, 0x93); break;
+        case 0x94: sub_a_r(gb, 0x94); break;
+        case 0x95: sub_a_r(gb, 0x95); break;
+        case 0x96: sub_a_r(gb, 0x96); break;
+        case 0x97: sub_a_r(gb, 0x97); break;
+        case 0x98: sbc_a_r(gb, 0x98); break;
+        case 0x99: sbc_a_r(gb, 0x99); break;
+        case 0x9a: sbc_a_r(gb, 0x9a); break;
+        case 0x9b: sbc_a_r(gb, 0x9b); break;
+        case 0x9c: sbc_a_r(gb, 0x9c); break;
+        case 0x9d: sbc_a_r(gb, 0x9d); break;
+        case 0x9e: sbc_a_r(gb, 0x9e); break;
+        case 0x9f: sbc_a_r(gb, 0x9f); break;
+        case 0xa0: and_a_r(gb, 0xa0); break;
+        case 0xa1: and_a_r(gb, 0xa1); break;
+        case 0xa2: and_a_r(gb, 0xa2); break;
+        case 0xa3: and_a_r(gb, 0xa3); break;
+        case 0xa4: and_a_r(gb, 0xa4); break;
+        case 0xa5: and_a_r(gb, 0xa5); break;
+        case 0xa6: and_a_r(gb, 0xa6); break;
+        case 0xa7: and_a_r(gb, 0xa7); break;
+        case 0xa8: xor_a_r(gb, 0xa8); break;
+        case 0xa9: xor_a_r(gb, 0xa9); break;
+        case 0xaa: xor_a_r(gb, 0xaa); break;
+        case 0xab: xor_a_r(gb, 0xab); break;
+        case 0xac: xor_a_r(gb, 0xac); break;
+        case 0xad: xor_a_r(gb, 0xad); break;
+        case 0xae: xor_a_r(gb, 0xae); break;
+        case 0xaf: xor_a_r(gb, 0xaf); break;
+        case 0xb0: or_a_r(gb, 0xb0); break;
+        case 0xb1: or_a_r(gb, 0xb1); break;
+        case 0xb2: or_a_r(gb, 0xb2); break;
+        case 0xb3: or_a_r(gb, 0xb3); break;
+        case 0xb4: or_a_r(gb, 0xb4); break;
+        case 0xb5: or_a_r(gb, 0xb5); break;
+        case 0xb6: or_a_r(gb, 0xb6); break;
+        case 0xb7: or_a_r(gb, 0xb7); break;
+        case 0xb8: cp_a_r(gb, 0xb8); break;
+        case 0xb9: cp_a_r(gb, 0xb9); break;
+        case 0xba: cp_a_r(gb, 0xba); break;
+        case 0xbb: cp_a_r(gb, 0xbb); break;
+        case 0xbc: cp_a_r(gb, 0xbc); break;
+        case 0xbd: cp_a_r(gb, 0xbd); break;
+        case 0xbe: cp_a_r(gb, 0xbe); break;
+        case 0xbf: cp_a_r(gb, 0xbf); break;
+        case 0xc0: ret_cc(gb, 0xc0); break;
+        case 0xc1: pop_rr(gb, 0xc1); break;
+        case 0xc2: jp_cc_a16(gb, 0xc2); break;
+        case 0xc3: jp_a16(gb, 0xc3); break;
+        case 0xc4: call_cc_a16(gb, 0xc4); break;
+        case 0xc5: push_rr(gb, 0xc5); break;
+        case 0xc6: add_a_d8(gb, 0xc6); break;
+        case 0xc7: rst(gb, 0xc7); break;
+        case 0xc8: ret_cc(gb, 0xc8); break;
+        case 0xc9: ret(gb, 0xc9); break;
+        case 0xca: jp_cc_a16(gb, 0xca); break;
+        case 0xcb: cb_prefix(gb, 0xcb); break;
+        case 0xcc: call_cc_a16(gb, 0xcc); break;
+        case 0xcd: call_a16(gb, 0xcd); break;
+        case 0xce: adc_a_d8(gb, 0xce); break;
+        case 0xcf: rst(gb, 0xcf); break;
+        case 0xd0: ret_cc(gb, 0xd0); break;
+        case 0xd1: pop_rr(gb, 0xd1); break;
+        case 0xd2: jp_cc_a16(gb, 0xd2); break;
+        case 0xd3: ill(gb, 0xd3); break;
+        case 0xd4: call_cc_a16(gb, 0xd4); break;
+        case 0xd5: push_rr(gb, 0xd5); break;
+        case 0xd6: sub_a_d8(gb, 0xd6); break;
+        case 0xd7: rst(gb, 0xd7); break;
+        case 0xd8: ret_cc(gb, 0xd8); break;
+        case 0xd9: reti(gb, 0xd9); break;
+        case 0xda: jp_cc_a16(gb, 0xda); break;
+        case 0xdb: ill(gb, 0xdb); break;
+        case 0xdc: call_cc_a16(gb, 0xdc); break;
+        case 0xdd: ill(gb, 0xdd); break;
+        case 0xde: sbc_a_d8(gb, 0xde); break;
+        case 0xdf: rst(gb, 0xdf); break;
+        case 0xe0: ld_da8_a(gb, 0xe0); break;
+        case 0xe1: pop_rr(gb, 0xe1); break;
+        case 0xe2: ld_dc_a(gb, 0xe2); break;
+        case 0xe3: ill(gb, 0xe3); break;
+        case 0xe4: ill(gb, 0xe4); break;
+        case 0xe5: push_rr(gb, 0xe5); break;
+        case 0xe6: and_a_d8(gb, 0xe6); break;
+        case 0xe7: rst(gb, 0xe7); break;
+        case 0xe8: add_sp_r8(gb, 0xe8); break;
+        case 0xe9: jp_hl(gb, 0xe9); break;
+        case 0xea: ld_da16_a(gb, 0xea); break;
+        case 0xeb: ill(gb, 0xeb); break;
+        case 0xec: ill(gb, 0xec); break;
+        case 0xed: ill(gb, 0xed); break;
+        case 0xee: xor_a_d8(gb, 0xee); break;
+        case 0xef: rst(gb, 0xef); break;
+        case 0xf0: ld_a_da8(gb, 0xf0); break;
+        case 0xf1: pop_rr(gb, 0xf1); break;
+        case 0xf2: ld_a_dc(gb, 0xf2); break;
+        case 0xf3: di(gb, 0xf3); break;
+        case 0xf4: ill(gb, 0xf4); break;
+        case 0xf5: push_rr(gb, 0xf5); break;
+        case 0xf6: or_a_d8(gb, 0xf6); break;
+        case 0xf7: rst(gb, 0xf7); break;
+        case 0xf8: ld_hl_sp_r8(gb, 0xf8); break;
+        case 0xf9: ld_sp_hl(gb, 0xf9); break;
+        case 0xfa: ld_a_da16(gb, 0xfa); break;
+        case 0xfb: ei(gb, 0xfb); break;
+        case 0xfc: ill(gb, 0xfc); break;
+        case 0xfd: ill(gb, 0xfd); break;
+        case 0xfe: cp_a_d8(gb, 0xfe); break;
+        case 0xff: rst(gb, 0xff); break;
     }
 }
 
-static opcode_t *opcodes[256] = {
-/*  X0          X1          X2          X3          X4          X5          X6          X7                */
-/*  X8          X9          Xa          Xb          Xc          Xd          Xe          Xf                */
-    nop,        ld_rr_d16,  ld_drr_a,   inc_rr,     inc_hr,     dec_hr,     ld_hr_d8,   rlca,       /* 0X */
-    ld_da16_sp, add_hl_rr,  ld_a_drr,   dec_rr,     inc_lr,     dec_lr,     ld_lr_d8,   rrca,
-    stop,       ld_rr_d16,  ld_drr_a,   inc_rr,     inc_hr,     dec_hr,     ld_hr_d8,   rla,        /* 1X */
-    jr_r8,      add_hl_rr,  ld_a_drr,   dec_rr,     inc_lr,     dec_lr,     ld_lr_d8,   rra,
-    jr_cc_r8,   ld_rr_d16,  ld_dhli_a,  inc_rr,     inc_hr,     dec_hr,     ld_hr_d8,   daa,        /* 2X */
-    jr_cc_r8,   add_hl_rr,  ld_a_dhli,  dec_rr,     inc_lr,     dec_lr,     ld_lr_d8,   cpl,
-    jr_cc_r8,   ld_rr_d16,  ld_dhld_a,  inc_rr,     inc_dhl,    dec_dhl,    ld_dhl_d8,  scf,        /* 3X */
-    jr_cc_r8,   add_hl_rr,  ld_a_dhld,  dec_rr,     inc_hr,     dec_hr,     ld_hr_d8,   ccf,
-    ld_b_b,     ld_b_c,     ld_b_d,     ld_b_e,     ld_b_h,     ld_b_l,     ld_b_dhl,   ld_b_a,     /* 4X */
-    ld_c_b,     nop,        ld_c_d,     ld_c_e,     ld_c_h,     ld_c_l,     ld_c_dhl,   ld_c_a,
-    ld_d_b,     ld_d_c,     nop,        ld_d_e,     ld_d_h,     ld_d_l,     ld_d_dhl,   ld_d_a,     /* 5X */
-    ld_e_b,     ld_e_c,     ld_e_d,     nop,        ld_e_h,     ld_e_l,     ld_e_dhl,   ld_e_a,
-    ld_h_b,     ld_h_c,     ld_h_d,     ld_h_e,     nop,        ld_h_l,     ld_h_dhl,   ld_h_a,     /* 6X */
-    ld_l_b,     ld_l_c,     ld_l_d,     ld_l_e,     ld_l_h,     nop,        ld_l_dhl,   ld_l_a,
-    ld_dhl_b,   ld_dhl_c,   ld_dhl_d,   ld_dhl_e,   ld_dhl_h,   ld_dhl_l,   halt,       ld_dhl_a,   /* 7X */
-    ld_a_b,     ld_a_c,     ld_a_d,     ld_a_e,     ld_a_h,     ld_a_l,     ld_a_dhl,   nop,
-    add_a_r,    add_a_r,    add_a_r,    add_a_r,    add_a_r,    add_a_r,    add_a_r,    add_a_r,    /* 8X */
-    adc_a_r,    adc_a_r,    adc_a_r,    adc_a_r,    adc_a_r,    adc_a_r,    adc_a_r,    adc_a_r,
-    sub_a_r,    sub_a_r,    sub_a_r,    sub_a_r,    sub_a_r,    sub_a_r,    sub_a_r,    sub_a_r,    /* 9X */
-    sbc_a_r,    sbc_a_r,    sbc_a_r,    sbc_a_r,    sbc_a_r,    sbc_a_r,    sbc_a_r,    sbc_a_r,
-    and_a_r,    and_a_r,    and_a_r,    and_a_r,    and_a_r,    and_a_r,    and_a_r,    and_a_r,    /* aX */
-    xor_a_r,    xor_a_r,    xor_a_r,    xor_a_r,    xor_a_r,    xor_a_r,    xor_a_r,    xor_a_r,
-    or_a_r,     or_a_r,     or_a_r,     or_a_r,     or_a_r,     or_a_r,     or_a_r,     or_a_r,     /* bX */
-    cp_a_r,     cp_a_r,     cp_a_r,     cp_a_r,     cp_a_r,     cp_a_r,     cp_a_r,     cp_a_r,
-    ret_cc,     pop_rr,     jp_cc_a16,  jp_a16,     call_cc_a16,push_rr,    add_a_d8,   rst,        /* cX */
-    ret_cc,     ret,        jp_cc_a16,  cb_prefix,  call_cc_a16,call_a16,   adc_a_d8,   rst,
-    ret_cc,     pop_rr,     jp_cc_a16,  ill,        call_cc_a16,push_rr,    sub_a_d8,   rst,        /* dX */
-    ret_cc,     reti,       jp_cc_a16,  ill,        call_cc_a16,ill,        sbc_a_d8,   rst,
-    ld_da8_a,   pop_rr,     ld_dc_a,    ill,        ill,        push_rr,    and_a_d8,   rst,        /* eX */
-    add_sp_r8,  jp_hl,      ld_da16_a,  ill,        ill,        ill,        xor_a_d8,   rst,
-    ld_a_da8,   pop_rr,     ld_a_dc,    di,         ill,        push_rr,    or_a_d8,    rst,        /* fX */
-    ld_hl_sp_r8,ld_sp_hl,   ld_a_da16,  ei,         ill,        ill,        cp_a_d8,    rst,
-};
-void GB_cpu_run(GB_gameboy_t *gb)
+__attribute__((always_inline)) inline void GB_cpu_run(GB_gameboy_t *gb)
 {
+    /* Fast path (track A): plain run mode. No STOP/HALT, no pending IME toggle, and no interrupt
+       dispatch or GB_timing_sync this iteration, so everything before "Run mode" below is a no-op
+       apart from clearing just_halted. */
+    if (likely(!(gb->stopped | gb->halted | gb->ime_toggle)) &&
+        likely(!gb->ime || !(gb->interrupt_enable & ((gb->io_registers[GB_IO_IF] & 0x1F) | 0x10)))) {
+        gb->just_halted = false;
+        goto run_mode;
+    }
+    
     if (unlikely(gb->stopped)) {
         GB_timing_sync(gb);
         GB_advance_cycles(gb, 4);
@@ -1615,6 +2095,10 @@ void GB_cpu_run(GB_gameboy_t *gb)
             leave_stop_mode(gb);
             GB_advance_cycles(gb, 8);
         }
+        return;
+    }
+    
+    if (gb->halted && GB_halt_fast_forward(gb)) {
         return;
     }
     
@@ -1701,6 +2185,7 @@ void GB_cpu_run(GB_gameboy_t *gb)
     }
     /* Run mode */
     else if (!gb->halted) {
+    run_mode:;
         uint8_t opcode = cycle_read(gb, gb->pc++);
         if (unlikely(gb->hdma_on)) {
             GB_hdma_run(gb);
@@ -1712,7 +2197,7 @@ void GB_cpu_run(GB_gameboy_t *gb)
             gb->pc--;
             gb->halt_bug = false;
         }
-        opcodes[opcode](gb, opcode);
+        execute_opcode(gb, opcode);
     }
     
     flush_pending_cycles(gb);

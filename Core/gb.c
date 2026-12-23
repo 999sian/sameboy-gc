@@ -11,6 +11,7 @@
 #endif
 #include "random.h"
 #include "gb.h"
+#include "fastpath.h"
 
 
 void GB_attributed_logv(GB_gameboy_t *gb, GB_log_attributes_t attributes, const char *fmt, va_list args)
@@ -378,6 +379,7 @@ static void generate_gbs_entry(GB_gameboy_t *gb, uint8_t *data)
 
 void GB_gbs_switch_track(GB_gameboy_t *gb, uint8_t track)
 {
+    GB_ff_sync(gb);
     GB_reset(gb);
     GB_write_memory(gb, 0xFF00 + GB_IO_LCDC, GB_LCDC_ENABLE);
     GB_write_memory(gb, 0xFF00 + GB_IO_TAC, gb->gbs_header.TAC);
@@ -422,6 +424,7 @@ void GB_gbs_switch_track(GB_gameboy_t *gb, uint8_t track)
     else {
         gb->interrupt_enable = 1;
     }
+    GB_ff_invalidate(gb);
 }
 
 int GB_load_gbs_from_buffer(GB_gameboy_t *gb, const uint8_t *buffer, size_t size, GB_gbs_info_t *info)
@@ -767,6 +770,27 @@ void GB_load_rom_from_buffer(GB_gameboy_t *gb, const uint8_t *buffer, size_t siz
     gb->rom = malloc(gb->rom_size);
     memset(gb->rom, 0xFF, gb->rom_size);
     memcpy(gb->rom, buffer, size);
+    GB_configure_cart(gb);
+    gb->tried_loading_sgb_border = false;
+    gb->has_sgb_border = false;
+    load_default_border(gb);
+}
+
+void GB_load_rom_from_owned_buffer(GB_gameboy_t *gb, uint8_t *buffer, size_t size, size_t capacity)
+{
+    GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
+    
+    if (capacity < rounded_rom_size(size)) {
+        GB_load_rom_from_buffer(gb, buffer, size);
+        free(buffer);
+        return;
+    }
+    gb->rom_size = rounded_rom_size(size);
+    if (gb->rom) {
+        free(gb->rom);
+    }
+    gb->rom = buffer;
+    memset(gb->rom + size, 0xFF, gb->rom_size - size);
     GB_configure_cart(gb);
     gb->tried_loading_sgb_border = false;
     gb->has_sgb_border = false;
@@ -1209,10 +1233,14 @@ unsigned GB_run(GB_gameboy_t *gb)
         return 228;
     }
     
+#ifndef GB_DISABLE_DEBUGGER
+    GB_ff_sync(gb); // The debugger reads registers directly (see GB_advance_cycles)
+#endif
     GB_debugger_run(gb);
     gb->cycles_since_run = 0;
     GB_set_running_thread(gb);
     GB_cpu_run(gb);
+    GB_ff_sync_run_cycles(gb); // For the return value and GB_run_frame (see GB_advance_cycles)
     GB_clear_running_thread(gb);
     if (unlikely(gb->vblank_just_occured)) {
         GB_update_faux_analog(gb);
@@ -1364,6 +1392,7 @@ bool GB_serial_get_data_bit(GB_gameboy_t *gb)
 
 void GB_serial_set_data_bit(GB_gameboy_t *gb, bool data)
 {
+    GB_ff_invalidate(gb);
     if (!(gb->io_registers[GB_IO_SC] & 0x80)) {
         /* Serial disabled */
         return;
@@ -1387,6 +1416,7 @@ void GB_serial_set_data_bit(GB_gameboy_t *gb, bool data)
 
 void GB_disconnect_serial(GB_gameboy_t *gb)
 {
+    GB_ff_invalidate(gb);
     GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
     gb->serial_transfer_bit_start_callback = NULL;
     gb->serial_transfer_bit_end_callback = NULL;
@@ -1685,6 +1715,7 @@ static void request_boot_rom(GB_gameboy_t *gb)
 
 static void GB_reset_internal(GB_gameboy_t *gb, bool quick)
 {
+    GB_ff_sync(gb);
     struct {
         uint8_t hram[sizeof(gb->hram)];
         uint8_t background_palettes_data[sizeof(gb->background_palettes_data)];
@@ -1797,6 +1828,8 @@ static void GB_reset_internal(GB_gameboy_t *gb, bool quick)
     gb->magic = GB_state_magic();
     request_boot_rom(gb);
     GB_rewind_push(gb);
+    GB_ff_invalidate(gb);
+    gb->ppu_sync_deferred = false;
 }
 
 void GB_reset(GB_gameboy_t *gb)
@@ -1934,6 +1967,7 @@ uint32_t GB_get_unmultiplied_clock_rate(GB_gameboy_t *gb)
 
 void GB_update_clock_rate(GB_gameboy_t *gb)
 {
+    GB_ff_invalidate(gb);
     if (gb->model & GB_MODEL_PAL_BIT) {
         gb->unmultiplied_clock_rate = SGB_PAL_FREQUENCY;
     }

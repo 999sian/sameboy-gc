@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "gb.h"
+#include "fastpath.h"
 
 typedef uint8_t read_function_t(GB_gameboy_t *gb, uint16_t addr);
 typedef void write_function_t(GB_gameboy_t *gb, uint16_t addr, uint8_t value);
@@ -499,6 +500,38 @@ static inline void sync_ppu_if_needed(GB_gameboy_t *gb, uint8_t register_accesse
     }
 }
 
+/* Track A: reading IF, LY or STAT forces a PPU sync, so the read sees exactly up-to-date values.
+   While the PPU waits at the mode 2 (state 5) or exact-length mode 3 (state 3) batch point and the
+   batch window is still open, a forced sync would only switch the remaining part of the window to the
+   per-dot slow path. In that part, the slow path changes no CPU-visible state: IF, LY and STAT are
+   untouched, and every blocked flag it would change (OAM index 37) or every IF/STAT change (mode 0
+   entry) lies outside the bounds below. Everything else it touches is read only after another forced
+   sync. So for these reads the forced sync can be replaced by the equivalent non-forced
+   (no-op) run, which lets the window be batched. */
+static inline bool ppu_read_sync_unobservable(GB_gameboy_t *gb, uint8_t reg)
+{
+    if (reg != GB_IO_IF && reg != GB_IO_LY && reg != GB_IO_STAT) return false;
+    /* Two places read display_cycles as a noise source, which makes batch vs dot path observable:
+       key bounce (get_input) and the IR sensor (ir_noise). Only skip while neither can run: no key is
+       bouncing (joypad_is_stable), and the IR port is idle. Anything that can start them mid-window first
+       calls GB_resolve_deferred_ppu_sync. HuC1/HuC3 IR is switched through MBC writes, so excluded. */
+    if (!gb->joypad_is_stable) return false;
+    if (gb->cartridge_type->mbc_type == GB_HUC1 || gb->cartridge_type->mbc_type == GB_HUC3) return false;
+    if ((gb->io_registers[GB_IO_RP] & 0xC0) == 0xC0 || gb->ir_warmup || gb->ir_decay) return false;
+    if (gb->display_state == 5) {
+        /* Mode 2 OAM scan: 4 ticks per object; the index-37 flag changes need > 152 ticks */
+        if (gb->display_cycles > 144) return false;
+    }
+    else if (gb->display_state == 3) {
+        /* Only the exact-length batch (no objects and no window): mode 0 starts after the window */
+        if (gb->mode3_batching_length == 300 || gb->display_cycles >= gb->mode3_batching_length * 2) return false;
+    }
+    else {
+        return false;
+    }
+    return GB_display_run_is_trivial(gb, 0);
+}
+
 internal uint8_t GB_read_oam(GB_gameboy_t *gb, uint8_t addr)
 {
     if (addr < 0xA0) {
@@ -620,7 +653,15 @@ static uint8_t read_high_memory(GB_gameboy_t *gb, uint16_t addr)
     }
 
     if (addr < 0xFF80) {
-        sync_ppu_if_needed(gb, addr);
+        if (ppu_read_sync_unobservable(gb, addr)) {
+            GB_display_run_trivial(gb, 0);
+            gb->ppu_sync_deferred = true;
+            gb->ppu_deferred_state = gb->display_state;
+            gb->ppu_deferred_line = gb->current_line;
+        }
+        else {
+            sync_ppu_if_needed(gb, addr);
+        }
         switch (addr & 0xFF) {
             case GB_IO_IF:
                 return gb->io_registers[GB_IO_IF] | 0xE0;
@@ -776,6 +817,9 @@ void GB_set_read_memory_callback(GB_gameboy_t *gb, GB_read_memory_callback_t cal
 uint8_t GB_read_memory(GB_gameboy_t *gb, uint16_t addr)
 {
     GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
+    if (GB_ff_read_needs_sync(addr) || unlikely(gb->read_memory_callback)) {
+        GB_ff_sync(gb); // See GB_advance_cycles
+    }
     
 #ifndef GB_DISABLE_DEBUGGER
     if (unlikely(gb->n_watchpoints)) {
@@ -823,6 +867,7 @@ uint8_t GB_read_memory(GB_gameboy_t *gb, uint16_t addr)
 uint8_t GB_safe_read_memory(GB_gameboy_t *gb, uint16_t addr)
 {
     GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
+    GB_ff_sync(gb); // See GB_advance_cycles
 
     if (unlikely(addr == 0xFF00 + GB_IO_JOYP)) {
         return gb->io_registers[GB_IO_JOYP];
@@ -1766,6 +1811,7 @@ static void write_high_memory(GB_gameboy_t *gb, uint16_t addr, uint8_t value)
                 if (!GB_is_cgb(gb)) {
                     return;
                 }
+                GB_resolve_deferred_ppu_sync(gb); /* may start IR sensing, which reads display_cycles */
                 if ((gb->io_registers[GB_IO_RP] ^ value) & 1) {
                     if (gb->infrared_callback) {
                         gb->infrared_callback(gb, value & 1);
@@ -1821,6 +1867,12 @@ void GB_set_write_memory_callback(GB_gameboy_t *gb, GB_write_memory_callback_t c
 void GB_write_memory(GB_gameboy_t *gb, uint16_t addr, uint8_t value)
 {
     GB_ASSERT_NOT_RUNNING_OTHER_THREAD(gb)
+    /* Writes that may affect the running fast-forward (see GB_advance_cycles). VRAM only reaches the
+       PPU, which syncs (and resets the cached wake limit) on its own. */
+    if (addr < 0x8000 || (addr >= 0xA000 && addr < 0xC000) || (addr >= 0xFE00 && (addr < 0xFF80 || addr == 0xFFFF)) ||
+        unlikely(gb->write_memory_callback)) {
+        GB_ff_invalidate(gb);
+    }
 #ifndef GB_DISABLE_DEBUGGER
     if (unlikely(gb->n_watchpoints)) {
         GB_debugger_test_write_watchpoint(gb, addr, value);
@@ -1876,9 +1928,17 @@ bool GB_is_dma_active(GB_gameboy_t *gb)
     return gb->dma_current_dest != 0xA1;
 }
 
+static void dma_run_full(GB_gameboy_t *gb);
+
 void GB_dma_run(GB_gameboy_t *gb)
 {
-    if (gb->dma_current_dest == 0xA1) return;
+    if (likely(gb->dma_current_dest == 0xA1)) return;
+    dma_run_full(gb);
+}
+
+static noinline void dma_run_full(GB_gameboy_t *gb)
+{
+    GB_ff_invalidate(gb);
     if (unlikely(gb->halted || gb->stopped)) return;
     signed cycles = gb->dma_cycles + gb->dma_cycles_modulo;
     gb->in_dma_read = true;

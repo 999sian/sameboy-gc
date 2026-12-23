@@ -1,4 +1,5 @@
 #include "gb.h"
+#include "fastpath.h"
 #include <stdio.h>
 #include <errno.h>
 #include <assert.h>
@@ -385,6 +386,7 @@ static void sanitize_bool(bool *b)
 
 static void sanitize_state(GB_gameboy_t *gb)
 {
+    gb->ppu_sync_deferred = false; // Unsaved: a loaded state never has a deferred PPU sync
     for (unsigned i = 0; i < 32; i++) {
         GB_palette_changed(gb, false, i * 2);
         GB_palette_changed(gb, true, i * 2);
@@ -579,6 +581,8 @@ static const uint8_t *get_header_bank(GB_gameboy_t *gb)
 
 static int save_state_internal(GB_gameboy_t *gb, virtual_file_t *file, bool append_bess)
 {
+    GB_ff_sync(gb);
+    GB_resolve_deferred_ppu_sync(gb); /* save exactly the state the per-dot path would have */
     errno = 0;
     if (file->write(file, GB_GET_SECTION(gb, header), GB_SECTION_SIZE(header)) != GB_SECTION_SIZE(header)) goto error;
     if (!DUMP_SECTION(gb, file, core_state)) goto error;
@@ -1320,6 +1324,7 @@ error:
 
 static int load_state_internal(GB_gameboy_t *gb, virtual_file_t *file)
 {
+    GB_ff_sync(gb);
     GB_gameboy_t save;
     
     /* Every unread value should be kept the same. */
@@ -1381,6 +1386,7 @@ static int load_state_internal(GB_gameboy_t *gb, virtual_file_t *file)
     sanitize_state(gb);
     GB_rewind_invalidate_for_backstepping(gb);
     gb->apu_output.sample_fraction = 0;
+    GB_ff_invalidate(gb);
     return 0;
 }
 

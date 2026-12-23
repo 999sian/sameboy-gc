@@ -203,6 +203,10 @@ typedef struct {
     
     GB_band_limited_t band_limited[GB_N_CHANNELS];
     double dac_discharge[GB_N_CHANNELS];
+    /* DAC_{DECAY,ATTACK}_SPEED / sample_rate, cached for dac_step_rate: the same
+       IEEE division render() used to do per channel per sample. */
+    double dac_decay_step, dac_attack_step;
+    unsigned dac_step_rate;
     struct {
         uint8_t multiplier[GB_N_CHANNELS];
         uint8_t enabled;

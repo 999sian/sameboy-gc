@@ -668,6 +668,29 @@ struct GB_gameboy_internal_s {
         bool is_mbc30;
 
         unsigned pending_cycles;
+        /* Track A: an IF/LY/STAT read skipped its forced PPU sync inside the batch window identified by
+           (ppu_deferred_line, ppu_deferred_state). See ppu_read_sync_unobservable in memory.c. Never saved. */
+        bool ppu_sync_deferred;
+        uint8_t ppu_deferred_state;
+        uint8_t ppu_deferred_line;
+        /* Running fast-forward (timing.c): GB_advance_cycles may consume up to ff_budget cycles with
+           counter updates only. Conservative; reset by GB_ff_invalidate whenever state it depends on
+           may have changed. Never saved. */
+        uint32_t ff_budget;
+        uint32_t ff_sample_increment;
+        /* Calls within the budget not yet applied to the counters that follow from them (GB_ff_sync) */
+        uint32_t ff_calls;
+        uint32_t ff_ticks; // DIV ticks
+        uint32_t ff_elapsed; // 8MHz cycles
+        uint32_t ff_run_mark; // Part of ff_elapsed already in cycles_since_last_sync/cycles_since_run
+        uint32_t ff_display_mark; // Part of ff_elapsed already applied to the PPU's counters
+        uint32_t ff_halt_budget; // The budget for GB_halt_fast_forward during a speed switch halt (ff_budget is 0)
+        int32_t ff_display_limit; // While within the budget, GB_display_run is trivial if display_cycles + cycles < this
+        uint8_t ff_tima_shift;
+        uint8_t ff_serial_shift;
+        bool ff_stale;
+        bool ff_ir_active;
+        bool ff_rtc_running;
                
         /* Various RAMs */
         uint8_t *ram;
@@ -945,6 +968,10 @@ int GB_load_boot_rom(GB_gameboy_t *gb, const char *path);
 void GB_load_boot_rom_from_buffer(GB_gameboy_t *gb, const unsigned char *buffer, size_t size);
 int GB_load_rom(GB_gameboy_t *gb, const char *path);
 void GB_load_rom_from_buffer(GB_gameboy_t *gb, const uint8_t *buffer, size_t size);
+/* As GB_load_rom_from_buffer, but takes ownership of a malloc'd buffer of
+ * capacity bytes instead of copying it, so a big ROM isn't held twice. A
+ * buffer too small for the rounded ROM size is copied and freed. */
+void GB_load_rom_from_owned_buffer(GB_gameboy_t *gb, uint8_t *buffer, size_t size, size_t capacity);
 int GB_load_isx(GB_gameboy_t *gb, const char *path);
 int GB_load_gbs_from_buffer(GB_gameboy_t *gb, const uint8_t *buffer, size_t size, GB_gbs_info_t *info);
 int GB_load_gbs(GB_gameboy_t *gb, const char *path, GB_gbs_info_t *info);
