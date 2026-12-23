@@ -1,0 +1,8 @@
+[submodule "third_party/SameBoy"]
+	path = third_party/SameBoy
+	url = https://github.com/999sian/sameboy-gc.git
+	branch = sameboy-core
+[submodule "third_party/open-gameboy-player"]
+	path = third_party/open-gameboy-player
+	url = https://github.com/999sian/open-gameboy-player.git
+	branch = main

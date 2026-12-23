@@ -1,0 +1,133 @@
+#---------------------------------------------------------------------------------
+# SameBoy GC: GameCube build (devkitPPC + libogc2; devkitARM for the GBA
+# controller program in Open GameBoy Player's frontend/gba/)
+#
+#   make                          build sameboy-gc.dol (ROMs are picked from storage)
+#   make ROM=path/to/game.gb      embed a ROM and boot straight into it (dev fallback)
+#   make TESTDISK=path/to/fat.img embed a FAT image, mounted as "ram:" (for emulators
+#                                 without an SD adapter, e.g. Dolphin; writes stay in RAM)
+#---------------------------------------------------------------------------------
+.SUFFIXES:
+
+DEVKITPRO ?= /opt/devkitpro
+DEVKITPPC ?= $(DEVKITPRO)/devkitPPC
+export DEVKITPRO DEVKITPPC
+include $(DEVKITPRO)/libogc2/gamecube_rules
+
+TARGET   := sameboy-gc
+BUILD    := build
+SOURCES  := source source/ui source/features
+SAMEBOY  := $(CURDIR)/third_party/SameBoy
+# Game Boy Player driver, from the Open GameBoy Player submodule.
+LIBGBP   := $(CURDIR)/third_party/open-gameboy-player/libgbp
+# The presentation layer (emgba video pipeline, VI modes, input, menus, OSD,
+# GBA controller program): libgcfrontend, also from Open GameBoy Player.
+GCF      := $(CURDIR)/third_party/open-gameboy-player/frontend
+
+ROM      ?=
+TESTDISK ?=
+
+SAMEBOY_CORE := gb.c sgb.c apu.c memory.c mbc.c timing.c display.c camera.c \
+                sm83_cpu.c joypad.c save_state.c random.c rumble.c cheats.c
+
+# GB_BIG_ENDIAN: SameBoy's defs.h picks its LE16/BE32 byte-order macros before
+# gb.h works out the byte order, so without it a PowerPC build stores BESS save
+# state blocks, RTC data in .sav files and SGB palettes and borders sent by games
+# in the wrong byte order (desktop SameBoy's save states then don't load).
+# Cheats and timekeeping are on (source/features/ uses them). Cheat search
+# needs the debugger, so gb.h keeps it off; features has its own. SameBoy's
+# own rewind is off: rewind is source/features/rewind_ring.c, on run-ahead's
+# snapshot (source/snapshot.c).
+SAMEBOY_DEFS := -DGB_BIG_ENDIAN= -DGB_INTERNAL -DGB_DISABLE_DEBUGGER -DGB_DISABLE_REWIND \
+                -DGB_VERSION='"$(shell cat $(SAMEBOY)/version.mk 2>/dev/null | sed -n 's/^VERSION := //p')"' \
+                -DGB_COPYRIGHT_YEAR='"2026"'
+
+# Tuning flags measured by the perf track C in Dolphin (about +20%, output bit-identical).
+OPT      ?= -O3 -flto -ffast-math -DNDEBUG -fno-schedule-insns -frename-registers -fira-region=one \
+            --param max-inline-insns-single=2000 --param max-inline-insns-auto=300 \
+            --param inline-unit-growth=300 --param large-function-growth=1000 \
+            --param large-stack-frame-growth=1000
+EXTRA_CFLAGS ?=
+
+CFLAGS    = -g $(OPT) -std=gnu11 -D_GNU_SOURCE -Wall -Wno-multichar -Wno-missing-braces \
+            -Wno-unused-result -Wno-format-truncation -Wno-maybe-uninitialized \
+            $(MACHDEP) $(INCLUDE) $(SAMEBOY_DEFS) $(EXTRA_CFLAGS)
+LDFLAGS   = -g $(OPT) $(MACHDEP) -Wl,-Map,$(notdir $@).map
+LIBS     := -lgbp -lgcfrontend -lfat -ldvm -lz -lasnd -lbba -lsodium -logc -lm
+
+ifneq ($(BUILD),$(notdir $(CURDIR)))
+#---------------------------------------------------------------------------------
+export OUTPUT   := $(CURDIR)/$(TARGET)
+export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) $(SAMEBOY)/Core $(CURDIR)/$(BUILD)/data
+export DEPSDIR  := $(CURDIR)/$(BUILD)
+export LD       := $(CC)
+BOOTROM_NAMES := dmg_boot mgb_boot cgb0_boot cgb_boot agb_boot sgb_boot sgb2_boot
+export OFILES_BIN := $(BOOTROM_NAMES:=.bin.o) $(if $(strip $(ROM)),rom.bin.o) $(if $(strip $(TESTDISK)),testdisk.bin.o)
+export OFILES_SOURCES := $(foreach dir,$(SOURCES),$(patsubst %.c,%.o,$(notdir $(wildcard $(dir)/*.c)))) \
+                  $(SAMEBOY_CORE:.c=.o)
+export OFILES   := $(OFILES_BIN) $(OFILES_SOURCES)
+export HFILES   := $(BOOTROM_NAMES:=_bin.h) $(if $(strip $(ROM)),rom_bin.h) $(if $(strip $(TESTDISK)),testdisk_bin.h) build_options.h
+export INCLUDE  := -I$(LIBGBP)/include -I$(CURDIR)/source -I$(CURDIR)/source/ui \
+                   $(foreach dir,video input ui settings gba,-I$(GCF)/$(dir)) -I$(CURDIR)/$(BUILD) -I$(SAMEBOY) -I$(LIBOGC_INC) \
+                   $(foreach dir,$(PORTLIBS),-I$(dir)/include)
+export LIBPATHS := -L$(CURDIR)/$(BUILD)/libgbp -L$(CURDIR)/$(BUILD)/gcfrontend -L$(LIBOGC_LIB) $(foreach dir,$(PORTLIBS),-L$(dir)/lib)
+export OPT EXTRA_CFLAGS
+
+BOOTROMS := $(CURDIR)/$(BUILD)/sameboy/bin/BootROMs
+
+.PHONY: $(BUILD) clean bootroms gcfrontend libgbp FORCE
+
+$(BUILD): bootroms gcfrontend libgbp
+	@mkdir -p $(BUILD)/data
+	@for b in $(BOOTROM_NAMES); do cmp -s $(BOOTROMS)/$$b.bin $(BUILD)/data/$$b.bin || cp $(BOOTROMS)/$$b.bin $(BUILD)/data/; done
+	@if [ -n "$(strip $(ROM))" ]; then cmp -s "$(ROM)" $(BUILD)/data/rom.bin || cp "$(ROM)" $(BUILD)/data/rom.bin; fi
+	@if [ -n "$(strip $(TESTDISK))" ]; then cmp -s "$(TESTDISK)" $(BUILD)/data/testdisk.bin || cp "$(TESTDISK)" $(BUILD)/data/testdisk.bin; fi
+	@{ echo "/* Generated by the Makefile. */"; \
+	   $(if $(strip $(ROM)),echo "#define SBGC_EMBEDDED_ROM 1";) \
+	   $(if $(strip $(TESTDISK)),echo "#define SBGC_TESTDISK 1";) true; } > $(BUILD)/build_options.h.tmp
+	@cmp -s $(BUILD)/build_options.h.tmp $(BUILD)/build_options.h || mv $(BUILD)/build_options.h.tmp $(BUILD)/build_options.h
+	@rm -f $(BUILD)/build_options.h.tmp
+	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+
+# Boot ROMs are assembled from SameBoy's own sources (needs RGBDS), with
+# output kept out of the submodule's tree.
+bootroms:
+	@$(MAKE) --no-print-directory -C $(SAMEBOY) \
+		BIN=$(CURDIR)/$(BUILD)/sameboy/bin OBJ=$(CURDIR)/$(BUILD)/sameboy/obj \
+		PB12_COMPRESS=$(CURDIR)/$(BUILD)/sameboy/pb12 \
+		$(foreach b,$(BOOTROM_NAMES),$(BOOTROMS)/$(b).bin)
+
+# libgcfrontend, with the same flags as SameBoy GC's own code (so -flto
+# reaches into it), into our build directory. Its GBA controller program
+# shows SameBoy GC's name.
+gcfrontend:
+	@$(MAKE) --no-print-directory -C $(GCF) GCF_BUILD=$(CURDIR)/$(BUILD)/gcfrontend/obj \
+		GCF_LIBDIR=$(CURDIR)/$(BUILD)/gcfrontend GCF_OPT='$(OPT)' \
+		GBA_TITLE='SameBoy GC controller'
+
+# libgbp is built with its own Makefile, into our build directory.
+libgbp:
+	@$(MAKE) --no-print-directory -C $(LIBGBP) GBP_BUILD=$(CURDIR)/$(BUILD)/libgbp/obj GBP_LIBDIR=$(CURDIR)/$(BUILD)/libgbp
+
+clean:
+	@echo clean ...
+	@rm -fr $(BUILD) $(OUTPUT).elf $(OUTPUT).dol $(OUTPUT).elf.map
+
+#---------------------------------------------------------------------------------
+else
+#---------------------------------------------------------------------------------
+DEPENDS := $(OFILES:.o=.d)
+
+$(OUTPUT).dol: $(OUTPUT).elf
+$(OUTPUT).elf: $(OFILES) libgbp/libgbp.a gcfrontend/libgcfrontend.a
+
+$(OFILES_SOURCES): $(HFILES)
+
+%.bin.o %_bin.h: %.bin
+	@echo $(notdir $<)
+	$(bin2o)
+
+-include $(DEPENDS)
+#---------------------------------------------------------------------------------
+endif
+#---------------------------------------------------------------------------------
