@@ -34,7 +34,7 @@ int main(void)
 	LibraryInit();
 	assert(LibraryFavourite("sd:/Another.gb"));
 	assert(!remove("library.txt"));
-	assert(remove("library.txt.bak")); /* a finished save leaves none */
+	assert(remove("library.txt.new")); /* a finished save leaves none */
 	assert(!chdir("/") && !rmdir(dir));
 	puts("library: all checks passed");
 }

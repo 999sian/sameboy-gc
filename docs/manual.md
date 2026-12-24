@@ -66,11 +66,13 @@ and sends it your controller's keys (L and R too in GBA mode; L + R together
 open the menu). The in-game menu has Reset, Power, a **Game Boy crop** (in GB
 mode, show only the 160x144 Game Boy picture) and Settings. The game keeps
 running while the menu is open. The console's Reset button or B + X + Start
-resets the GBA.
+resets the GBA: it is off for as long as you hold it, and for at least a second.
 
 **Live diagnostics** shows the incoming frame and audio rates, skipped frames and audio restarts. **Match cartridge LCD** optionally selects GBC colour for GB mode or GBA colour for GBA mode. The hardware only reports those two modes. Use the GX writer for colour profiles. After signal loss, video resumes when frames return. Reset while the signal is missing reconnects and restarts the cartridge.
 
-Confirm Power off and wait for the power-off indication before changing cartridges. The Player keeps running in the menu until powered off.
+Confirm Power off and wait for the power-off indication before changing cartridges, or hold Reset while you do. The Player keeps running in the menu until powered off.
+
+**Cartridge watch** (Settings, Controls) cuts the Player's power when the cartridge has been out for half a second, or when one is put into an empty slot, while it is on; it comes on again by itself once a cartridge is in. It is off at first, because it needs a cartridge whose signal is steady: if the signal goes away for longer than half a second by itself, the game starts again in the middle of play. If it was back within a second, that happens only once, and the watch then stops until the next start. On or off, Live diagnostics counts: *cart out 3x, 25ms, irq 1* means that the console saw the cartridge as taken out three times, for 25 ms at most, with one interrupt. It hasn't been tried on real hardware yet.
 
 What it can and can't play:
 
@@ -91,7 +93,7 @@ lists what to check.
 
 ## Files
 
-Battery saves, save states, settings and the library are written to a temporary file, synced and read back before replacement. While writing, keep space for the new copy and the old one (`.tmp` and `.bak`; the `.bak` is removed once the new copy is in place). If power goes in between, the next read puts the finished new copy in place. A file you delete yourself stays deleted. A failed battery write retries after a quiet interval. Quitting with an unresolved failure requires confirmation. Library paths are stored in `apps/sameboy-gc/library.txt` on the boot device.
+Battery saves, save states, settings and the library are first written to a second file beside them (`.new`) and read back. Then the file itself is written and checked, and the `.new` is deleted, so keep room for a second copy. If the power goes or the card refuses to write, the next start has the old version or the new one, and the next try works. A failed battery write retries after a quiet interval. Quitting with an unresolved failure requires confirmation. A game whose save can't be read doesn't start, because it would soon write a new save over it: check the card and press A again. Library paths are stored in `apps/sameboy-gc/library.txt` on the boot device.
 
 - **Battery saves**: `<rom name>.sav` beside the ROM (for `game.zip`, `game.sav`). They are written a few seconds after the game last changes its save RAM, when the in-game menu opens, on reset and on quitting. Each write is skipped if the contents haven't changed.
 - **Save states**: `<rom name>.s1` … `.s9` and `.s0` beside the ROM, in SameBoy's format. They load in desktop SameBoy and desktop states load here.
@@ -126,7 +128,7 @@ Battery saves, save states, settings and the library are written to a temporary 
 | Picture border | Off, On | at once |
 | Video buffering | 0: racing (may tear), 1: next retrace, 2: one queued | at once |
 | Copy filter | Auto (deflicker in 480i), Pass-through, 2:1 line average, Deflicker, Scanlines, Hybrid scanlines | at once |
-| Colour space | YCbCr BT.601, YCbCr BT.709, and with the CPU writer: RGB limited, YCbCr BT.2020, RGB BT.2020, HLG via BT.601, HLG YCbCr BT.2100 | at once |
+| Colour space | YCbCr BT.601, YCbCr BT.709 (nearly right through GX, less so with the Saturation intent; exact with the CPU writer), and with the CPU writer: RGB limited, YCbCr BT.2020, RGB BT.2020, HLG via BT.601, HLG YCbCr BT.2100 | at once |
 | Picture writer | GX (filters, interpolation), CPU (exact colour) | at once |
 | Chroma siting | Left, Centre, Right (shown when the CPU writer is used) | at once |
 | On-screen display | Off, Messages, Messages + fps | at once |
@@ -152,6 +154,7 @@ Battery saves, save states, settings and the library are written to a temporary 
 | Opposite directions | Off (both reach the game), Neutral (cancel) | at once |
 | Controller polling | Auto (about 1000 Hz), Once a field, 1000 … 100 Hz | at once |
 | Reset hold | Off, 63 frames, 73 frames (as the Start-up Disc) | at once |
+| Cartridge watch | Off, On (shown with a Game Boy Player attached) | at once |
 | Game Boy A, B, Select, Start, Turbo A, Turbo B, Fast-forward, Rewind, Slow motion, Screenshot, Audio recording | None, A, B, X, Y, Z, Start, L, R, C up/down/left/right | at once |
 | Turbo rate | 30, 15, 10, 7.5 Hz | at once |
 | High-pass filter | Off, Accurate, Preserve waveform | at once |

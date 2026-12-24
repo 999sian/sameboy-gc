@@ -39,9 +39,8 @@ void GBPModeAllowCPU(bool allowed);
 void GBPModeReset(void);
 void GBPModeSetPower(bool on);
 bool GBPModePowered(void);
-const char *GBPModePowerStatus(void);
-/* The reset_hold setting: the GBA is kept off while held is true, and
- * cold-boots when it goes false (unless powered off from the menu). */
+/* The Reset button: the GBA is kept off while held is true, and cold-boots
+ * when it goes false, also if it had been powered off from the menu. */
 void GBPModeHoldReset(bool held);
 /* Picture settings changed in the menu. */
 void GBPModeApplySettings(void);
@@ -54,7 +53,14 @@ extern const char *const gbp_mode_crop_names[GBP_CROP_COUNT];
 /* "Game Boy Advance Game Pak, 59.73 fps" etc. */
 bool GBPModeGB(void);
 bool GBPModeSignalLost(void);
+/* Why there is no picture, or NULL. */
+const char *GBPModeNoPicture(void);
 void GBPModeDiagnostics(char *out, unsigned size);
+/* The cartridge watch has stopped until the next start: the cartridge's
+ * signal can't be trusted. */
+bool GBPModeCartUnsteady(void);
 void GBPModeDescribe(char *out, unsigned size);
+/* Under the menu's title: whether the game runs. */
+const char *GBPModeSubtitle(void);
 
 #endif /* SBGC_GBP_MODE_H */

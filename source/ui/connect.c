@@ -193,11 +193,9 @@ static void fetch_art(void)
 		char key[73], file[160];
 		ArtName(key, name);
 		path(file, key);
-		if (job == FETCH_ALL && StorageRecover(file)) {
-			struct stat st;
-			if (!stat(file, &st) && st.st_size == ART_SIZE)
-				continue;
-		}
+		struct stat st;
+		if (job == FETCH_ALL && !stat(file, &st) && st.st_size == ART_SIZE)
+			continue;
 		StorageMakeParents(file);
 		size_t size = 0;
 		uint8_t *buf = download(key, ART_SIZE, &size);
@@ -252,7 +250,7 @@ static void *run(void *unused)
 		uint8_t *dol = package + (rollback ? 0 : PACKAGE_HEADER);
 		size_t size = package_size - (rollback ? 0 : PACKAGE_HEADER);
 		StorageMakeParents(target);
-		if (StorageReplace(target, dol, size)) {
+		if (StorageInstall(target, dol, size)) {
 			char file[180];
 			snprintf(file, sizeof file, "%s.version", target);
 			if (rollback || !StorageWriteFile(file, package + 72, 31))
@@ -271,7 +269,8 @@ static void *run(void *unused)
 		package = job == CHECK ? download(name, MAX_DOL + PACKAGE_HEADER, &package_size) :
 		          StorageReadFile(file, &package_size, MAX_DOL + PACKAGE_HEADER);
 		if (!package)
-			strcpy(result, "Package unavailable. Check the companion or SD card.");
+			strcpy(result, rollback ? "No backup yet. Each installation makes one." :
+			                          "Package unavailable. Check the companion or SD card.");
 		else if (!(rollback ? DolValid(package, package_size) :
 		           PackageValid(package, package_size, app, channel, key)))
 			strcpy(result, "Invalid package, signature or DOL. Nothing changed.");

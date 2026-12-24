@@ -6,6 +6,7 @@ spikes/*/build/
 __pycache__/
 tests/flippy_proto_test
 tests/gb_players_test
+tests/gbp_mode_test
 tests/sha1_test
 tests/romload_test
 tests/safe_file_test

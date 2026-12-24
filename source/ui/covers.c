@@ -134,7 +134,6 @@ void CoversPrepare(menu_t *menu, char **names)
 			continue;
 		if (!grid)
 			history(names[it->id], slot->played, sizeof slot->played);
-		StorageRecover(file);
 		FILE *f = fopen(file, "rb");
 		if (!f)
 			continue;

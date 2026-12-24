@@ -203,7 +203,6 @@ int main(int argc, char **argv)
 	unsigned suppress[GB_INPUT_PORTS] = {0}; /* game keys held since the menu closed */
 	bool was_menu = false;
 	reset_hold_t reset_hold = {0};
-	bool reset_was = false;
 	double last_gb_hz = 0;
 
 	for (unsigned frame = 0;; frame++) {
@@ -218,7 +217,7 @@ int main(int argc, char **argv)
 
 		if (UIActive()) {
 			state.reset = false; /* the Reset button does nothing in menus */
-			reset_was = SYS_ResetButtonDown() || reset_combo();
+			reset_hold.down = SYS_ResetButtonDown() || reset_combo();
 			UIUpdate();
 			GBPModeIdle();
 		} else if ((EmuLoaded() || GBPModeActive()) && (menu_combo()
@@ -247,19 +246,12 @@ int main(int argc, char **argv)
 				suppress[port] &= keys[port];
 				live[port] = keys[port] & ~suppress[port];
 			}
-			/* Reset (button or B+X+Start): a reset, or with reset_hold
-			 * the GBA stays off for that many frames and until let go
-			 * (GBI's --delay-reset). */
-			bool reset = SYS_ResetButtonDown() || reset_combo();
-			if ((reset && !reset_was) || state.reset) {
-				if (TableResetHoldFrames(settings.reset_hold))
-					ResetHoldPress(&reset_hold, TableResetHoldFrames(settings.reset_hold));
-				else
-					GBPModeReset();
-			}
-			reset_was = reset;
+			/* Reset (button or B+X+Start): the GBA's power switch, off
+			 * until let go, and with reset_hold (GBI's --delay-reset)
+			 * for at least that many frames. */
+			GBPModeHoldReset(ResetHoldFrame(&reset_hold, SYS_ResetButtonDown() || reset_combo(),
+			                                state.reset, TableResetHoldFrames(settings.reset_hold)));
 			state.reset = false;
-			GBPModeHoldReset(ResetHoldTick(&reset_hold, reset));
 			GBPModeRunFrame(GBInputMerge(live));
 		} else if (running) {
 			for (unsigned port = 0; port < GB_INPUT_PORTS; port++) {
@@ -271,18 +263,14 @@ int main(int argc, char **argv)
 
 			/* Reset button (or B+X+Start): hold to keep the game in reset,
 			 * and with reset_hold for at least that many frames (GBI's
-			 * --delay-reset); it starts again when let go. */
-			bool reset = SYS_ResetButtonDown() || reset_combo();
-			/* (state.reset: the button's interrupt, or still set from
-			 * holding.) */
-			if ((reset && !reset_was) || (state.reset && !EmuResetHeld())) {
-				ResetHoldPress(&reset_hold, TableResetHoldFrames(settings.reset_hold));
-				EmuSetResetHeld(true);
-			}
-			reset_was = reset;
-			if (!ResetHoldTick(&reset_hold, reset) && EmuResetHeld()) {
-				EmuSetResetHeld(false);
-				EmuReset();
+			 * --delay-reset); it starts again when let go. (state.reset:
+			 * the button's interrupt, or still set from holding.) */
+			bool off = ResetHoldFrame(&reset_hold, SYS_ResetButtonDown() || reset_combo(),
+			                          state.reset && !EmuResetHeld(), TableResetHoldFrames(settings.reset_hold));
+			if (off != EmuResetHeld()) {
+				EmuSetResetHeld(off);
+				if (!off)
+					EmuReset();
 			}
 
 			/* Whole Game Boy frames per drawn frame: one, or two in 30 Hz
@@ -319,7 +307,7 @@ int main(int argc, char **argv)
 		EmuAllowCPU(running);
 		GBPModeAllowCPU(running);
 		if (running && GBPModeActive()) {
-			OSDSetStatus(GBPModeSignalLost() ? "No video - waiting for signal" : NULL);
+			OSDSetStatus(GBPModeNoPicture());
 			OSDSetCorner(NULL);
 			OSDSetInfo(NULL);
 			GBPModeDraw(false);

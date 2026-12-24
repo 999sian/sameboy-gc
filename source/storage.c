@@ -201,6 +201,7 @@ void StorageInit(int argc, char **argv)
 
 void StorageRescan(void)
 {
+	StorageForget();
 	for (unsigned i = 0; i < device_count; i++) {
 		if (devices[i].mounted) {
 			if (i == DEV_FLIPPY)

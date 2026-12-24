@@ -16,6 +16,7 @@
 #include <Core/gb.h>
 
 #include "settings.h"
+#include "gbp_mode.h"
 #include "state.h"
 #include "storage.h"
 #include "video_options.h"
@@ -193,6 +194,11 @@ static const char *const bind_names[] = {
 
 #define N(a) (int)(sizeof(a) / sizeof((a)[0]))
 
+static const char *watch_name(void)
+{
+	return settings.cart_watch && GBPModeCartUnsteady() ? "On (signal unsteady)" : onoff_names[settings.cart_watch];
+}
+
 static bool chroma_available(void)
 {
 	return settings.colour_output == COUT_CPU || !TABLE_CSPACE_GX(settings.colourspace);
@@ -250,6 +256,7 @@ const option_t settings_options[] = {
 	{ "socd",             "Opposite directions", "Controls",  &settings.socd,             SOCD_COUNT,            table_socd_tokens,     table_socd_names,     APPLY_LIVE },
 	{ "poll",             "Controller polling", "Controls",   &settings.poll,             POLL_COUNT,            table_poll_tokens,     table_poll_names,     APPLY_LIVE },
 	{ "reset_hold",       "Reset hold",       "Controls",     &settings.reset_hold,       RHOLD_COUNT,           table_reset_hold_tokens, table_reset_hold_names, APPLY_LIVE },
+	{ "cart_watch",       "Cartridge watch",  "Controls",     &settings.cart_watch,       N(onoff_tokens),       onoff_tokens,          onoff_names,          APPLY_LIVE, GBPModeAvailable, watch_name },
 	/* Batch 1 parity features (source/features/). */
 	{ "map_a",            "Game Boy A",       "Controls",     &settings.bind[ACT_A],      N(bind_tokens),    bind_tokens,    bind_names,    APPLY_LIVE },
 	{ "map_b",            "Game Boy B",       "Controls",     &settings.bind[ACT_B],      N(bind_tokens),    bind_tokens,    bind_names,    APPLY_LIVE },

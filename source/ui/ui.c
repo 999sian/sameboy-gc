@@ -394,7 +394,7 @@ static void load_rom(const char *path)
 
 	CoversFree();
 	if (!EmuLoad(path, rom, size)) {
-		MenuStatus(&menu, "Couldn't start that ROM.");
+		MenuStatus(&menu, "%s", EmuLoadError());
 		return;
 	}
 
@@ -598,7 +598,7 @@ static void build_gbp_menu(unsigned select_id_)
 {
 	MenuClear(&menu);
 	snprintf(menu.title, sizeof menu.title, "Game Boy Player");
-	snprintf(menu.subtitle, sizeof menu.subtitle, "%s", GBPModePowered() ? "Game still running" : GBPModePowerStatus());
+	snprintf(menu.subtitle, sizeof menu.subtitle, "%s", GBPModeSubtitle());
 	snprintf(menu.hint, sizeof menu.hint, "A:select B:resume");
 	GBPModeDescribe(menu.note, sizeof menu.note);
 	menu.clock = true;
@@ -1207,8 +1207,7 @@ void UIUpdate(void)
 			break;
 		case SCREEN_GAME_MENU:
 			if (GBPModeActive()) {
-				snprintf(menu.subtitle, sizeof menu.subtitle, "%s", !GBPModePowered() ? GBPModePowerStatus() :
-				         GBPModeSignalLost() ? "No signal" : "Game still running");
+				snprintf(menu.subtitle, sizeof menu.subtitle, "%s", GBPModeSubtitle());
 				menu_item_t *item = MenuSelected(&menu);
 				if (item && item->id == ID_RESET)
 					item->help = GBPModeSignalLost() ? "Reconnects the Player and restarts the cartridge." : "Restarts the cartridge.";

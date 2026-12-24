@@ -6,6 +6,7 @@
  * Copyright (c) 2026 SameBoy GC contributors.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <malloc.h>
@@ -432,9 +433,32 @@ static bool memory_for(size_t bytes)
 	return FeatFreeMemory() >= bytes + MEMORY_SLACK;
 }
 
+static const char *load_error;
+
+const char *EmuLoadError(void)
+{
+	return load_error;
+}
+
+/* The game's save, or NULL if it has none. If neither is certain, the game had
+ * better not start: it would soon write a new save over the old one. */
+static bool battery_read(uint8_t **data, size_t *size)
+{
+	char path[1100];
+	battery_path(path, sizeof path);
+	*data = NULL;
+	if (!base_path[0])
+		return true;
+	if (!StorageRecover(path))
+		return errno == ENOENT;
+	*data = StorageReadFile(path, size, 4 * 1024 * 1024);
+	return *data != NULL;
+}
+
 bool EmuLoad(const char *path, uint8_t *rom, size_t size)
 {
 	EmuUnload();
+	load_error = "Couldn't start that ROM.";
 
 	/* SameBoy keeps our buffer (RomBufferSize bytes, see romfile.h) as its
 	 * ROM, so only its RAM and VRAM are still to come. Copying it instead
@@ -451,6 +475,14 @@ bool EmuLoad(const char *path, uint8_t *rom, size_t size)
 	char *dot = strrchr(base_path, '.');
 	if (dot && (!slash || dot > slash))
 		*dot = '\0';
+
+	uint8_t *save;
+	size_t save_size = 0;
+	if (!battery_read(&save, &save_size)) {
+		free(rom);
+		load_error = "Can't read this game's save. A retries. Check the card.";
+		return false;
+	}
 
 	GB_init(&gb, model_for(rom, size));
 	borrowed_border_fixed = false;
@@ -471,13 +503,10 @@ bool EmuLoad(const char *path, uint8_t *rom, size_t size)
 	frames_since_reset = 0;
 	loaded = true;
 
-	char sav[1100];
-	battery_path(sav, sizeof sav);
-	if (base_path[0])
-		StorageRecover(sav);
 	battery_failed = false;
-	if (base_path[0])
-		GB_load_battery(&gb, sav);
+	if (save)
+		GB_load_battery_from_buffer(&gb, save, save_size);
+	free(save);
 	GB_reset(&gb);
 	battery_remember();
 	GB_clear_battery_dirty(&gb);
@@ -878,8 +907,7 @@ bool EmuLoadState(unsigned slot)
 	state_path(path, sizeof path, slot);
 
 	size_t size;
-	StorageRecover(path);
-	uint8_t *buf = StorageReadFile(path, &size, 4 * 1024 * 1024);
+	uint8_t *buf = StorageRecover(path) ? StorageReadFile(path, &size, 4 * 1024 * 1024) : NULL;
 	if (!buf)
 		return false;
 

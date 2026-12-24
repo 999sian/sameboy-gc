@@ -21,6 +21,8 @@
  * embedded ROM); the battery save and save states live beside it, with its
  * extension replaced. */
 bool EmuLoad(const char *path, uint8_t *rom, size_t size);
+/* Why it failed, for the menu. */
+const char *EmuLoadError(void);
 /* Saves the battery if needed and frees the game. */
 void EmuUnload(void);
 bool EmuLoaded(void);

@@ -24,9 +24,11 @@
 
 #include "emu.h"
 #include "gb_audio.h"
+#include "gba.h"
 #include "gbp_mode.h"
 #include "input.h"
 #include "interp.h"
+#include "link.h"
 #include "osd.h"
 #include "settings.h"
 #include "frontend.h"
@@ -63,6 +65,20 @@ static void mark_shown(const gbp_frame_t *f)
 	taken = f->number;
 	shown = f;
 }
+
+/* The frame for a draw that shows only one: the newest, but if it has only
+ * just come, the one before it first (GBP_FRAME_SETTLE_US in gbp.h). */
+static const gbp_frame_t *next_frame(void)
+{
+	const gbp_frame_t *f = newest;
+	if (f && shown && f->number - taken > 1 && gettime() - f->timestamp < microsecs_to_ticks(GBP_FRAME_SETTLE_US)) {
+		const gbp_frame_t *before = recent[(f->number - 1) % GBP_FRAME_RING];
+		if (before && before->number == f->number - 1)
+			return before;
+	}
+	return f;
+}
+
 static bool have_base;
 static uint64_t window_t0;
 
@@ -207,6 +223,8 @@ void GBPModeRunFrame(unsigned gb_keys)
 		if (gc_controller.data[chan].held & PAD_TRIGGER_R)  lr |= GBP_KEY_R;
 		if (n64_controller.data[chan].held & N64_BUTTON_L)  lr |= GBP_KEY_L;
 		if (n64_controller.data[chan].held & N64_BUTTON_R)  lr |= GBP_KEY_R;
+		if (GBAKeys(chan) & SBGC_LINK_KEY_L)                lr |= GBP_KEY_L;
+		if (GBAKeys(chan) & SBGC_LINK_KEY_R)                lr |= GBP_KEY_R;
 	}
 	if (lr != (GBP_KEY_L | GBP_KEY_R))
 		k |= lr;
@@ -297,11 +315,13 @@ static void converted(unsigned slot)
 
 /* GBI's Standard Edition interpolation: the frames that completed during the
  * last refresh interval, each covering those before by how much of the
- * interval was left (gbp_interp), over the last one shown. */
+ * interval was left (gbp_interp), over the last one shown. A blend covers them
+ * all by the same amount instead (interp.h), so there the newest frame stands
+ * out, and has to change as steadily as a single one. */
 static void draw_interp(bool faded)
 {
 	uint64_t now = gettime();
-	const gbp_frame_t *f = newest;
+	const gbp_frame_t *f = settings.blend ? next_frame() : newest;
 
 	if (f && (!shown || f->number != taken)) {
 		uint32_t first = shown ? taken + 1 : f->number;
@@ -366,10 +386,15 @@ void GBPModeDraw(bool faded)
 	if (!active)
 		return;
 
+	/* Whatever cut the power: when it comes back, the counter starts from
+	 * zero, and so does the wait for a picture. */
+	if (!gbp_power())
+		restart_counter();
+
 	/* High-Fidelity's CPU writer (colour.h): the newest frame straight
 	 * into the XFB, not under a menu (which GX draws). */
 	if (ColourCPU() && cpu_allowed && !faded && powered) {
-		const gbp_frame_t *f = newest;
+		const gbp_frame_t *f = next_frame();
 		if (f) {
 			if (!shown || f->number != taken) {
 				mark_shown(f);
@@ -395,7 +420,7 @@ void GBPModeDraw(bool faded)
 	if (InterpActive()) {
 		draw_interp(faded);
 	} else {
-		const gbp_frame_t *f = newest;
+		const gbp_frame_t *f = next_frame();
 		if (f && (!shown || f->number != taken)) {
 			mark_shown(f);
 			follow_crop(f);
@@ -417,7 +442,6 @@ void GBPModeReset(void)
 	if (active) {
 		gbp_reset();
 		powered = true;
-		restart_counter();
 	}
 }
 
@@ -428,7 +452,6 @@ void GBPModeSetPower(bool on)
 		if (!on)
 			GBAudioStop();
 		powered = on;
-		restart_counter();
 	}
 }
 
@@ -437,14 +460,11 @@ void GBPModeHoldReset(bool held)
 	if (!active || held == held_reset)
 		return;
 	held_reset = held;
-	/* Off while held; on release the GBA cold-boots (if it was on). */
+	/* Off while held; on release the GBA cold-boots. Switched off in the
+	 * menu before, it comes on as well; switched off meanwhile, it doesn't. */
+	if (held)
+		powered = true;
 	gbp_set_power(held ? false : powered);
-	restart_counter();
-}
-
-const char *GBPModePowerStatus(void)
-{
-	return gbp_get_control().powered ? "Powering off - wait" : "Power off";
 }
 
 bool GBPModePowered(void)
@@ -454,6 +474,7 @@ bool GBPModePowered(void)
 
 void GBPModeApplySettings(void)
 {
+	gbp_set_cart_watch(settings.cart_watch);
 	bool rebuild = !texture || FrontendSourceStale() || state.filter != settings.filter ||
 	               state.scaler != settings.scaler;
 	state.filter = settings.filter;
@@ -475,12 +496,15 @@ void GBPModeDescribe(char *out, unsigned size)
 	gbp_stats_t st;
 	gbp_get_stats(&st);
 
-	if (!powered) {
-		snprintf(out, size, "%s", c.powered ? "Powering off - wait" : "Power off. Change cartridge, then select Power on.");
+	if (gbp_get_state() == GBP_STATE_OFF) {
+		snprintf(out, size, "%s", c.powered ? "Powering off - wait"
+			: powered ? "Held in reset until the menu closes"
+			: "Power off. Change cartridge, then select Power on.");
 		return;
 	}
-	if (GBPModeSignalLost()) {
-		snprintf(out, size, "No video - waiting for signal");
+	const char *text = GBPModeNoPicture();
+	if (text) {
+		snprintf(out, size, "%s", text);
 		return;
 	}
 	const char *what = !c.valid ? "Waiting for the Game Boy Player"
@@ -493,7 +517,7 @@ bool GBPModeGB(void) { return gb_mode; }
 
 bool GBPModeSignalLost(void)
 {
-	if (!active || !powered || held_reset)
+	if (!active || !gbp_power())
 		return false;
 	const gbp_frame_t *f = newest;
 	uint64_t last = f && f->timestamp > started_at ? f->timestamp : started_at;
@@ -501,10 +525,48 @@ bool GBPModeSignalLost(void)
 	return now > last && now - last > millisecs_to_ticks(1500);
 }
 
+const char *GBPModeNoPicture(void)
+{
+	if (!active)
+		return NULL;
+	switch (gbp_get_state()) {
+		case GBP_STATE_NO_CART:    return "Cartridge out. Put one in to start.";
+		case GBP_STATE_RESTARTING: return "Restarting";
+		case GBP_STATE_ON:         return GBPModeSignalLost() ? "No video - waiting for signal" : NULL;
+		default:                   return NULL; /* the player switched it off */
+	}
+}
+
+const char *GBPModeSubtitle(void)
+{
+	if (!powered)
+		return gbp_get_control().powered ? "Powering off - wait" : "Power off";
+	return GBPModeSignalLost() ? "No signal" : gbp_power() ? "Game still running" : "Game not running";
+}
+
 void GBPModeDiagnostics(char *out, unsigned size)
 {
 	gbp_stats_t st;
 	gbp_get_stats(&st);
-	snprintf(out, size, "%.1f fps %.0f Hz  skip %u  gaps %u", st.frame_hz,
-	         st.audio_hz, (unsigned)skipped, GBAudioUnderruns());
+	int n = snprintf(out, size, "%.1f fps %.0f Hz  skip %u  gaps %u", st.frame_hz,
+	                 st.audio_hz, (unsigned)skipped, GBAudioUnderruns());
+	if (n < 0 || (unsigned)n >= size || (!st.cart_drops && !st.cart_irqs))
+		return;
+	/* The console saw the cartridge as taken out: how often, for how long
+	 * at most, and how many interrupts said so. */
+	char time[16];
+	if (st.cart_drop_us < 1000000)
+		snprintf(time, sizeof time, "%ums", (unsigned)(st.cart_drop_us + 999) / 1000);
+	else
+		snprintf(time, sizeof time, "%.1fs", st.cart_drop_us / 1e6);
+	snprintf(out + n, size - n, "  cart out %ux, %s, irq %u", (unsigned)st.cart_drops, time, (unsigned)st.cart_irqs);
+}
+
+bool GBPModeCartUnsteady(void)
+{
+	if (!active)
+		return false;
+	gbp_stats_t st;
+	gbp_get_stats(&st);
+	return st.cart_unsteady;
 }

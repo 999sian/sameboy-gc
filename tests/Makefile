@@ -21,10 +21,11 @@ BOOTROMS ?= $(firstword $(wildcard ../build/sameboy/bin/BootROMs) $(HOME)/Downlo
 RA_FRAMES ?= 1500
 
 .PHONY: all clean runahead latency rewind
-all: safe-file library flippy_proto_test gb_players_test sha1_test romload_test runahead latency rewind
+all: safe-file library flippy_proto_test gb_players_test gbp_mode_test sha1_test romload_test runahead latency rewind
 	./flippy_proto_test
 	./romload_test
 	./gb_players_test
+	./gbp_mode_test
 	@if [ -f $(TESTROMS)/tobu.gb ] && command -v sha1sum > /dev/null; then \
 		./sha1_test $(TESTROMS)/tobu.gb `sha1sum < $(TESTROMS)/tobu.gb | cut -c1-40`; \
 	else \
@@ -39,6 +40,15 @@ flippy_proto_test: flippy_proto_test.c ../source/flippy_proto.c ../source/flippy
 
 gb_players_test: gb_players_test.c ../source/gb_players.c ../source/gb_players.h
 	$(CC) $(CFLAGS) -o $@ gb_players_test.c ../source/gb_players.c
+
+# Game Boy Player mode, with Open GameBoy Player's stand-ins for libogc2.
+OGBP      := ../third_party/open-gameboy-player
+GBP_MODE  := ../source/gbp_mode.c $(OGBP)/frontend/video/interp.c $(OGBP)/frontend/settings/tables.c \
+             $(OGBP)/libgbp/src/gbp_interp.c
+gbp_mode_test: gbp_mode_test.c $(GBP_MODE) $(OGBP)/app/tests/console/gccore.h
+	$(CC) $(CFLAGS) -std=gnu11 -Wno-missing-field-initializers -Wno-unused-parameter -Wno-sign-compare \
+		-I$(OGBP)/app/tests/console $(foreach dir,video input ui settings audio gba,-I$(OGBP)/frontend/$(dir)) \
+		-I$(OGBP)/libgbp/include -isystem $(SAMEBOY) '-DGB_VERSION="x"' -o $@ gbp_mode_test.c $(GBP_MODE) -lm
 
 # Rebuilt when the flags here change (the struct layout depends on them).
 core/%.o: $(SAMEBOY)/Core/%.c $(wildcard $(SAMEBOY)/Core/*.h) Makefile
@@ -122,17 +132,18 @@ latency: runahead_latency
 	fi
 
 clean:
-	rm -rf romload_test safe_file_test library_test flippy_proto_test gb_players_test sha1_test runahead_test runahead_latency rewind_test core logs lag/lag.gb lag/lag.o rtcsram/rtcsram.gb rtcsram/rtcsram.o
+	rm -rf romload_test safe_file_test library_test flippy_proto_test gb_players_test gbp_mode_test sha1_test runahead_test runahead_latency rewind_test core logs lag/lag.gb lag/lag.o rtcsram/rtcsram.gb rtcsram/rtcsram.o
 
+# The shared file writer has its own test.
 SAFE_DIR := ../third_party/open-gameboy-player/frontend/settings
 .PHONY: safe-file
-safe-file: safe_file_test.c $(SAFE_DIR)/safe_file.c
-	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -I$(SAFE_DIR) -Wl,--wrap=rename,--wrap=fsync -o safe_file_test $^
+safe-file: $(SAFE_DIR)/../tests/safe_file_test.c $(SAFE_DIR)/safe_file.c
+	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -I$(SAFE_DIR) -o safe_file_test $<
 	./safe_file_test
 
 .PHONY: library
 library: library_test.c ../source/ui/library.c $(SAFE_DIR)/safe_file.c
-	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -I$(SAFE_DIR) -I$(SAFE_DIR)/../video -o library_test $^
+	$(CC) $(CFLAGS) -D_DEFAULT_SOURCE -I$(SAFE_DIR) -I$(SAFE_DIR)/../video -o library_test $^
 	./library_test
 
 # Optional PC companion tests require Python, Pillow, cryptography and host libsodium.

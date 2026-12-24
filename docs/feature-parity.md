@@ -58,7 +58,7 @@ Status: ✅ done · 🔄 in progress · 📋 planned · ⛔ not possible on Game
 | GBI SR: SOCD cancelling | ✅ | `socd` = neutral: Left+Right and Up+Down from different sources cancel; one D-pad reporting both passes through (the "relaxed" rule) |
 | GBI SR: 48 ms audio buffer | ✅ | `audio_buffer` = low: 32 ms held ready, plus up to 16 ms in the DSP's queue |
 | GBI SR: poll rate, delay-video, vfilter/gamma, blend, delay-reset | ✅ | `poll` (vsync, 100–1000 Hz, auto 2x at 120 Hz), `video_buffers` (0 races the beam, 1 default, 2 queues), `vfilter` (pass, 2:1, deflicker, scanlines, hybrid: a two-pass copy per line parity, which Dolphin can't emulate and so falls back to one pass there), `blend` (one-pole 75/50/25 %), `reset_hold` (63/73 frames held off) |
-| GBI HF: colour spaces, chroma siting, CPU writer | ✅ | `colourspace` ycc601/ycc709 on the GX path (709 by pre-compensating the picture); rgb709, ycc2020, rgb2020, hlg601, hlg2020 and `chroma_location` through `colour_output` = cpu, a 32768-entry table and integer line replication into the XFB. Off by default; it skips the GX filters and costs emulation time (see README) |
+| GBI HF: colour spaces, chroma siting, CPU writer | ✅ | `colourspace` ycc601/ycc709 on the GX path (709 by pre-compensating the picture: nearly right; exact with the CPU writer); rgb709, ycc2020, rgb2020, hlg601, hlg2020 and `chroma_location` through `colour_output` = cpu, a 32768-entry table and integer line replication into the XFB. Off by default; it skips the GX filters and costs emulation time (see README) |
 | GBI `.cli` importer | ✅ | Settings → Import GBI .cli file: maps `--format`, `--scan-mode`, `--colorspace`, `--output-matrix`, `--chroma-location`, `--delay-video`, `--delay-reset`, `--poll`, `--vfilter`, `--gamma`, `--blend`, `--osd-input`, `--profile`, `--scaler`, `--filter`, `--dither`, ... and lists what was ignored |
 | ROM SHA-1 | ✅ | In-game menu, for speedrun verification |
 | TAS movie playback | ✅ | In-game menu → Play movie: GBI input logs (`.txt`, `.gz`, sub-frame timing) and BizHawk `.bk2`. No recording yet |
@@ -87,7 +87,7 @@ A picture feature added there reaches both.
 | Picture: 240x160 frames through the video pipeline | ✅ | ✅ | Filters, scalers, dithering, 59.73 Hz modes |
 | Sound: PWM decode, pitch follows the measured rate | ✅ | ✅ | 65536 Hz from the GBA's clock |
 | Keys, including L/R | ✅ | ✅ | L/R are kept from the GBA in GB mode, so its stretch toggle never runs (the app has a setting to pass them) |
-| Reset and power | ✅ | ✅ | Reset = power off for 300 ms (guess). The app's Reset button and B+X+Start hold the power off while held; B+X+Start for 0.5 s exits |
+| Reset and power | ✅ | ✅ | Off for at least a second, as with the Start-up Disc. The Reset button and B+X+Start hold the power off while held; in the app, B+X+Start for 0.5 s exits |
 | GBA sleep (stop mode) | ✅ | ✅ | Woken at once with L+R+Select, then L+R |
 | Sound decoder window (512/256 GBA cycles) and stream choice | Auto | ✅ setting | To settle on hardware |
 | Game Boy crop (160x144 out of the GBA frame) | ✅ in-game menu | ✅ setting | Auto crops in GB mode unless the GBA is stretching |
@@ -95,6 +95,7 @@ A picture feature added there reaches both.
 | Temporal interpolation (as in Game Boy Interface Standard Edition) | ✅ | ✅ | The `interpolation` setting: blends the frames by their libgbp arrival times (`gbp_interp`) |
 | Profiles and the Speedrun / High-Fidelity options | ✅ | ✅ | The same settings in both (libgcfrontend `tables.h`, `presets.c`); High-Fidelity uses the CPU writer by default only in the app, where it costs nothing that matters |
 | Crop-auto (GBI HF: only the black lines go) | ✅ crop "Black lines only" | ✅ `gb_crop = lines` | 240x144 while the lines above and below are black |
+| Cartridge taken out while on: power cut, on again with the next one | ✅ | ✅ | `cart_watch`, off by default until the cartridge signal has been measured on hardware; both programs count how often it goes away |
 | Reset hold (GBI's `--delay-reset`) | ✅ | ✅ | `reset_hold`: the GBA stays off for 63 or 73 frames and until Reset is let go |
 | Colour profiles (Game Boy Interface, Gambatte, GBA, GBA SP, GBC, ...) | ✅ | ✅ | The `colour_profile` setting, as for emulated games |
 | In-game menu | ✅ L+R | ✅ X or L+R | The game keeps running |

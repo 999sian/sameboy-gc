@@ -106,6 +106,7 @@ typedef struct {
 	int socd;             /* SOCD_* */
 	int audio_buffer;     /* AUDIOBUF_* */
 	int reset_hold;       /* RHOLD_* */
+	int cart_watch;       /* 0 off, 1 on: taking the cartridge out of the Game Boy Player cuts its power */
 	int input_viewer;     /* VIEWER_* */
 	int frame_counter;    /* 0 off, 1 on */
 	int colourspace;      /* CSPACE_* */

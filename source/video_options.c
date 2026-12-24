@@ -92,7 +92,7 @@ _Static_assert(TABLE_PROFILE_COUNT == COLOUR_PROFILE_COUNT, "profile tables");
 
 /* What VideoOptionsApply last set up, to see what changed. */
 static bool applied;
-static int applied_profile, applied_intent, applied_dither, applied_blend;
+static int applied_profile, applied_intent, applied_colourspace, applied_dither, applied_blend;
 
 static bool strobe_possible(void)
 {
@@ -169,11 +169,13 @@ bool VideoOptionsApply(void)
 	if (GBPModeActive() && settings.gbp_lcd)
 		profile = GBPModeGB() ? COLOUR_PROFILE_GBC : COLOUR_PROFILE_GBA;
 
-	if (!applied || profile != applied_profile || intent != applied_intent) {
-		if (ProfileSet(profile, intent) || !applied)
+	if (!applied || profile != applied_profile || intent != applied_intent ||
+	    settings.colourspace != applied_colourspace) {
+		if (ProfileSet(profile, intent, settings.colourspace) || !applied)
 			rebuild = true;
 		applied_profile = profile;
 		applied_intent = intent;
+		applied_colourspace = settings.colourspace;
 	}
 
 	/* The dither pattern texture is set up for one pattern, and the colour
